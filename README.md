@@ -25,6 +25,8 @@ GitHub (Code) ──► Google Colab GPU (Thin Launcher Notebook)
 
 ```text
 asr_vn_kids/
+├── docs/
+│   └── data_pipeline.md               # Đặc tả pipeline thu thập, clean, VAD, pseudo-label & Lhotse Shar
 ├── configs/
 │   └── train_zipformer_offline.yaml   # Cấu hình model, data, MinIO, W&B, ONNX export
 ├── notebooks/

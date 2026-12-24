@@ -21,6 +21,7 @@ env/
 
 # Training artifacts, datasets, models, logs
 /data/
+/data_prep/
 /exp/
 /checkpoints/
 /onnx_exports/
