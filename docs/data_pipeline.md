@@ -119,15 +119,15 @@ flowchart TD
 - **Lọc lỗi tự động:**
   - HTTP ≠ 200 (404/403/timeout) → đánh dấu `failed_404` trong `registry.sqlite`.
   - File hỏng / không có audio stream → đánh dấu `failed_decode`.
-  - Âm lượng quá nhỏ (`mean_volume < -45 dB`) hoặc không có tín hiệu (`max_volume < -30 dB`) → đánh dấu `rejected_quality`.
+  - Âm lượng quá nhỏ (`mean_volume < -35 dB`) hoặc không có tín hiệu (`max_volume < -24 dB`) → đánh dấu `rejected_quality`.
   - Tỷ lệ clipping quá cao (> 2% mẫu chạm ngưỡng đỉnh ±1.0) → đánh dấu `rejected_quality`.
 
 #### Bước 3: Cắt đoạn câu bằng Silero VAD & Lọc rác âm thanh
-- Chạy **Silero VAD** (`16kHz`, `threshold = 0.5`, `min_speech_duration_ms = 400`, `min_silence_duration_ms = 500`, padding `120ms` đầu/cuối).
-- Gom các vùng speech liền kề thành từng **segment** dài từ **`1.5s` đến `15.0s`** (nếu câu dài > 15s thì tách tại điểm nghỉ nhỏ nhất; nếu đoạn ngắn < 1.5s mà không ghép được thì bỏ).
+- Chạy **Silero VAD** (`16kHz`, `threshold = 0.45`, `min_speech_duration = 0.35s`, `min_silence_duration = 0.30s`, padding `200ms` đầu/cuối có chặn không tràn sang đoạn kế tiếp).
+- Gom các vùng speech gần nhau (`gap <= 0.25s`, trần gom mềm `12s`) thành từng **segment** dài từ **`1.5s` đến `15.0s`**. Nếu một đoạn liên tục vẫn vượt `15.0s`, tự động tìm **điểm năng lượng thấp nhất (khoảng nghỉ/nhịp thở)** trong cửa sổ `[8.25s..15.0s]` để cắt, tránh cắt cụt giữa từ.
 - **Lọc chất lượng ở mức segment:**
   - Bỏ segment có tỷ lệ speech/tổng thời lượng quá thấp (`speech_ratio < 0.35`).
-  - Ước lượng **SNR** (so sánh năng lượng vùng speech vs. vùng non-speech); bỏ các đoạn quá ồn (`snr_db < 5 dB` — giúp lọc bớt tiếng gà gáy/xe máy lấn át giọng nói).
+  - Ước lượng **SNR** (so sánh năng lượng vùng speech vs. vùng non-speech); bỏ các đoạn quá ồn/thì thầm (`snr_db < 10.0 dB`, `mean_db < -35.0 dB`).
   - Riêng với `free_trial_video_service`: chạy thêm kiểm tra số lượt nói/giọng (hoặc cắt tách từng lượt nói riêng lẻ, loại đoạn lặp quá ngắn) để không dính giọng phụ huynh mớm bài chung 1 đoạn với trẻ.
 - **Đầu ra của Giai đoạn A:**
   - Thư mục audio sạch dạng `FLAC 16kHz mono` chia theo `split` (`train/`, `valid/`, `test/`).
@@ -146,6 +146,7 @@ flowchart TD
     - **Teacher 1:** `Whisper-large-v3` (hoặc `faster-whisper large-v3`, `language="en"`, tắt hallucination trên im lặng).
     - **Teacher 2:** `NVIDIA Parakeet-TDT-0.6B` / `Canary` (hoặc `Gemini Audio`).
   - Chuẩn hóa text cả 2 đầu ra (bỏ dấu câu, chữ thường/hoa đồng nhất, chuẩn hóa số sang chữ, bỏ dấu tiếng Việt ở tên riêng như `Ha Noi`, `Nghe An`).
+  - **Lọc ngôn ngữ tiếng Anh (Language ID):** Loại bỏ các đoạn hội thoại **tiếng Việt ngoài lề** đầu/cuối video (kiểu *"Mẹ quay chưa"*, *"Nào..."*) bằng cách chỉ giữ các đoạn có `detected_language == "en"` và `lang_prob >= 0.75`.
   - Tính độ lệch **`teacher_wer`** giữa Teacher 1 & Teacher 2:
     - **Giữ (`labeled_ok`)** khi `teacher_wer <= 0.12` (12%) và số từ ≥ 2 và tốc độ nói hợp lý (`0.5 <= words_per_sec <= 5.5`).
     - **Loại (`rejected_consensus`)** khi 2 teacher phiên âm khác nhau nhiều (dấu hiệu học sinh đọc quá biến dạng không nhận diện được, tiếng Việt chen ngang, hoặc nhiễu nặng).
@@ -172,10 +173,10 @@ flowchart TD
 | `min_pronunciation_score` | `3` | Bỏ các bài điểm 0–2 (chủ yếu nhiễu/không nói được) |
 | `max_docs_per_speaker_per_batch` | `2` (hoặc `null` = lấy hết) | Chỉ giới hạn *trong 1 batch nhỏ* để ưu tiên đa dạng giọng; các bài còn lại của học sinh đó vẫn được lấy ở các batch sau |
 | `sample_rate` / `format` | `16000 Hz`, mono, `FLAC` | Chuẩn đầu vào Zipformer & Lhotse Shar |
-| `min_mean_db` | `-45.0 dB` | Lọc audio quá nhỏ / im lặng |
+| `min_mean_db` | `-35.0 dB` | Lọc audio quá nhỏ / thì thầm / im lặng |
 | `max_clip_ratio` | `0.02` (2%) | Lọc audio bị rè/vỡ tiếng nặng |
-| `vad_segment_min_sec` | `1.5 s` | Bỏ đoạn quá ngắn / tiếng động |
-| `vad_segment_max_sec` | `15.0 s` | Giới hạn chiều dài tránh tràn VRAM T4 |
-| `min_snr_db` | `5.0 dB` | Lọc đoạn tạp âm nền quá lớn |
+| `vad_min_silence_sec` / `merge_gap_sec` | `0.30 s` / `0.25 s` | Tách gọn theo nhịp nghỉ câu, tránh dính cục 15s |
+| `vad_segment_min_sec` / `max_sec` | `1.5 s` / `15.0 s` | Cắt tại điểm năng lượng thấp nhất nếu >15s |
+| `min_snr_db` | `10.0 dB` | Lọc đoạn tạp âm nền quá lớn / rè mờ |
 | `download_workers` | `4` | Số luồng tải + `ffmpeg` song song |
 | `sync_registry_every_n` | `200` bài | Đồng bộ `registry.sqlite` lên MinIO định kỳ |

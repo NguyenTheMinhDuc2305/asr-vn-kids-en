@@ -22,18 +22,18 @@ SILERO_VAD_ONNX_URL = (
 @dataclass
 class CleaningThresholds:
     sample_rate: int = 16000
-    min_mean_db: float = -45.0
-    min_peak_db: float = -30.0
+    min_mean_db: float = -35.0
+    min_peak_db: float = -24.0
     max_clip_ratio: float = 0.02
-    vad_threshold: float = 0.5
-    vad_min_silence_sec: float = 0.5
-    vad_min_speech_sec: float = 0.4
+    vad_threshold: float = 0.45
+    vad_min_silence_sec: float = 0.30
+    vad_min_speech_sec: float = 0.35
     segment_min_sec: float = 1.5
     segment_max_sec: float = 15.0
-    segment_pad_sec: float = 0.12
-    merge_gap_sec: float = 0.6
+    segment_pad_sec: float = 0.20
+    merge_gap_sec: float = 0.25
     min_speech_ratio: float = 0.35
-    min_snr_db: float = 5.0
+    min_snr_db: float = 10.0
     http_timeout_sec: int = 45
 
 
@@ -129,7 +129,8 @@ def run_silero_vad_intervals(
     cfg.silero_vad.threshold = thresholds.vad_threshold
     cfg.silero_vad.min_silence_duration = thresholds.vad_min_silence_sec
     cfg.silero_vad.min_speech_duration = thresholds.vad_min_speech_sec
-    cfg.silero_vad.max_speech_duration = thresholds.segment_max_sec
+    # Allow VAD to find natural pauses up to 25s; we split >15s at lowest-energy troughs ourselves
+    cfg.silero_vad.max_speech_duration = max(thresholds.segment_max_sec + 10.0, 25.0)
     cfg.silero_vad.window_size = 512
     cfg.sample_rate = sr
     cfg.num_threads = 1
@@ -156,48 +157,96 @@ def run_silero_vad_intervals(
     return intervals
 
 
+def _find_lowest_energy_cut(
+    samples: np.ndarray,
+    sr: int,
+    window_start_sec: float,
+    window_end_sec: float,
+    frame_ms: int = 120,
+    hop_ms: int = 20,
+) -> float:
+    """Find the quietest pause inside [window_start_sec, window_end_sec] to avoid mid-word splits."""
+    s_idx = max(0, int(window_start_sec * sr))
+    e_idx = min(len(samples), int(window_end_sec * sr))
+    frame_len = max(1, int(sr * frame_ms / 1000))
+    hop_len = max(1, int(sr * hop_ms / 1000))
+    if e_idx - s_idx <= frame_len:
+        return (window_start_sec + window_end_sec) / 2.0
+
+    best_pos = (s_idx + e_idx) // 2
+    best_energy = float("inf")
+    for pos in range(s_idx, e_idx - frame_len + 1, hop_len):
+        seg = samples[pos : pos + frame_len]
+        energy = float(np.mean(np.square(seg, dtype=np.float64)))
+        if energy < best_energy:
+            best_energy = energy
+            best_pos = pos + frame_len // 2
+    return best_pos / sr
+
+
 def merge_and_bound_intervals(
     raw_intervals: list[tuple[float, float]],
     total_duration: float,
     thresholds: CleaningThresholds,
+    samples: Optional[np.ndarray] = None,
 ) -> list[tuple[float, float, float]]:
     """Merge nearby VAD intervals into [segment_min_sec, segment_max_sec] utterances.
 
+    Avoids mid-word cuts by splitting long intervals at the lowest-energy pause trough.
     Returns list of (padded_start, padded_end, speech_ratio).
     """
     if not raw_intervals:
         return []
 
+    # Soft target when merging multiple intervals so sentences stay natural (~<= 12s)
+    merge_target_max = min(thresholds.segment_max_sec, 12.0)
+
     groups: list[list[tuple[float, float]]] = [[raw_intervals[0]]]
     for s, e in raw_intervals[1:]:
         cur_start = groups[-1][0][0]
         prev_end = groups[-1][-1][1]
-        if (s - prev_end) <= thresholds.merge_gap_sec and (e - cur_start) <= thresholds.segment_max_sec:
+        if (s - prev_end) <= thresholds.merge_gap_sec and (e - cur_start) <= merge_target_max:
             groups[-1].append((s, e))
         else:
             groups.append([(s, e)])
 
     bounded: list[tuple[float, float, float]] = []
-    for grp in groups:
+    for idx_g, grp in enumerate(groups):
         g_start = grp[0][0]
         g_end = grp[-1][1]
         speech_sum = sum(e - s for s, e in grp)
 
-        pad_start = max(0.0, g_start - thresholds.segment_pad_sec)
-        pad_end = min(total_duration, g_end + thresholds.segment_pad_sec)
+        # Avoid padding past midpoint into neighbor speech groups
+        prev_bound = (groups[idx_g - 1][-1][1] + g_start) / 2.0 if idx_g > 0 else 0.0
+        next_bound = (
+            (g_end + groups[idx_g + 1][0][0]) / 2.0
+            if idx_g + 1 < len(groups)
+            else total_duration
+        )
+        pad_start = max(prev_bound, g_start - thresholds.segment_pad_sec)
+        pad_end = min(next_bound, g_end + thresholds.segment_pad_sec)
         dur = pad_end - pad_start
         if dur < thresholds.segment_min_sec:
             continue
 
-        # If a single continuous speech chunk exceeded segment_max_sec, split cleanly
         if dur > thresholds.segment_max_sec:
             t = pad_start
             while t < pad_end:
-                t_end = min(pad_end, t + thresholds.segment_max_sec)
+                remaining = pad_end - t
+                if remaining <= thresholds.segment_max_sec:
+                    t_end = pad_end
+                elif samples is not None:
+                    win_lo = t + max(thresholds.segment_min_sec + 2.0, thresholds.segment_max_sec * 0.55)
+                    win_hi = min(pad_end, t + thresholds.segment_max_sec)
+                    t_end = _find_lowest_energy_cut(samples, thresholds.sample_rate, win_lo, win_hi)
+                else:
+                    t_end = min(pad_end, t + thresholds.segment_max_sec)
                 sub_dur = t_end - t
                 if sub_dur >= thresholds.segment_min_sec:
                     ratio = min(1.0, speech_sum / max(dur, 1e-6))
                     bounded.append((round(t, 4), round(t_end, 4), round(ratio, 3)))
+                if t_end <= t:
+                    break
                 t = t_end
         else:
             ratio = min(1.0, speech_sum / max(dur, 1e-6))
@@ -272,7 +321,7 @@ def clean_audio_waveform(
             }
         )
 
-    bounded = merge_and_bound_intervals(raw_intervals, total_duration, local_thresh)
+    bounded = merge_and_bound_intervals(raw_intervals, total_duration, local_thresh, samples=samples)
     if not bounded:
         return DocumentCleanResult(
             status="rejected_no_speech",
