@@ -85,10 +85,11 @@ def sample_edupia_candidates(
     free_trial_quota = int(max_candidates * free_trial_ratio) if include_free_trial else 0
     sse_quota = max_candidates - free_trial_quota
 
-    per_stratum_fetch = max(25, (sse_quota // max(1, len(strata))) * 3)
     sse_col = db["speaking_score_evaluation"]
 
-    stratum_iters: list[Iterator[dict]] = []
+    # Open lazy MongoDB cursors per (grade, score_bucket) so multi-wave 50h+ runs
+    # seamlessly skip seen_doc_ids without ever hitting a small static .limit() ceiling.
+    stratum_cursors = []
     for grade, lo, hi in strata:
         raw_num = grade.replace("GRADE_", "")
         query = {
@@ -108,9 +109,10 @@ def sample_edupia_candidates(
             "evaluationResult.duration": 1,
             "evaluationResult.summaryResult.pronunciationScore": 1,
         }
-        docs = list(sse_col.find(query, projection).sort("_id", -1).limit(per_stratum_fetch))
-        if docs:
-            stratum_iters.append(iter(docs))
+        cursor = sse_col.find(query, projection).sort("_id", -1).batch_size(100)
+        stratum_cursors.append(cursor)
+
+    stratum_iters: list[Iterator[dict]] = [iter(c) for c in stratum_cursors]
 
     selected: list[CandidateDocument] = []
     local_seen = set(seen_doc_ids)
@@ -173,7 +175,7 @@ def sample_edupia_candidates(
                 {"_id": 1, "profileId": 1, "audioUrl": 1, "correctText": 1},
             )
             .sort("_id", -1)
-            .limit(free_trial_quota * 4)
+            .batch_size(100)
         )
         added_ft = 0
         for doc in ft_cursor:
@@ -206,6 +208,11 @@ def sample_edupia_candidates(
             local_spk[spk_hash] = local_spk.get(spk_hash, 0) + 1
             added_ft += 1
 
+    for cur in stratum_cursors:
+        try:
+            cur.close()
+        except Exception:
+            pass
     client.close()
     logger.info(
         "Sampled %d new candidate documents (speaking_score_evaluation=%d, free_trial_video_service=%d)",
