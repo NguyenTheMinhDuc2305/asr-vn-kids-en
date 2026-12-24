@@ -1,0 +1,438 @@
+from __future__ import annotations
+
+import inspect
+import logging
+import re
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from asr_vn_kids.config import PipelineConfig
+from asr_vn_kids.data.hf_shar import download_base_model, download_shar_dataset
+from asr_vn_kids.data.shar_datamodule import build_shar_dataloaders
+from asr_vn_kids.storage.minio_store import LatestState, MinioCheckpointStore
+from asr_vn_kids.training.wandb_logger import WandbTracker
+
+logger = logging.getLogger(__name__)
+
+
+def _ensure_icefall_on_path(icefall_dir: Path) -> Path:
+    recipe_dir = icefall_dir / "egs" / "librispeech" / "ASR" / "zipformer"
+    if not recipe_dir.exists():
+        raise FileNotFoundError(
+            f"icefall Zipformer recipe not found at {recipe_dir}. "
+            "Run scripts/setup_colab_env.py or clone https://github.com/k2-fsa/icefall first."
+        )
+    for p in (str(icefall_dir), str(recipe_dir)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    return recipe_dir
+
+
+def _detect_bpe_casing(sp) -> str:
+    """Detect whether the SentencePiece vocabulary expects UPPERCASE or lowercase English text."""
+    upper_count = 0
+    lower_count = 0
+    for idx in range(min(sp.get_piece_size(), 500)):
+        piece = sp.id_to_piece(idx)
+        if piece.startswith("<") and piece.endswith(">"):
+            continue
+        for ch in piece:
+            if ch.isalpha():
+                if ch.isupper():
+                    upper_count += 1
+                elif ch.islower():
+                    lower_count += 1
+    return "upper" if upper_count >= lower_count else "lower"
+
+
+def _normalize_text(text: str, casing: str) -> str:
+    text = re.sub(r"[^a-zA-Z0-9'\s]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.upper() if casing == "upper" else text.lower()
+
+
+def _build_icefall_params(cfg: PipelineConfig, sp, exp_dir: Path):
+    import train as icefall_train  # from icefall/egs/librispeech/ASR/zipformer/train.py
+
+    params = icefall_train.get_params()
+    m = cfg.model
+    t = cfg.training
+
+    params.exp_dir = exp_dir
+    params.vocab_size = sp.get_piece_size()
+    params.blank_id = sp.piece_to_id("<blk>") if sp.piece_to_id("<blk>") >= 0 else 0
+    params.unk_id = sp.unk_id()
+    params.feature_dim = 80
+
+    # Architecture (must match base pretrained checkpoint)
+    params.causal = m.causal
+    params.use_transducer = m.use_transducer
+    params.use_ctc = m.use_ctc
+    params.use_attention_decoder = False
+    params.use_cr_ctc = False
+    params.num_encoder_layers = m.num_encoder_layers
+    params.downsampling_factor = m.downsampling_factor
+    params.feedforward_dim = m.feedforward_dim
+    params.num_heads = m.num_heads
+    params.encoder_dim = m.encoder_dim
+    params.query_head_dim = m.query_head_dim
+    params.value_head_dim = m.value_head_dim
+    params.pos_head_dim = m.pos_head_dim
+    params.pos_dim = m.pos_dim
+    params.encoder_unmasked_dim = m.encoder_unmasked_dim
+    params.cnn_module_kernel = m.cnn_module_kernel
+    params.decoder_dim = m.decoder_dim
+    params.joiner_dim = m.joiner_dim
+    params.context_size = m.context_size
+
+    # Optimization & loss params
+    params.num_epochs = t.num_epochs
+    params.base_lr = t.base_lr
+    params.lr_epochs = t.lr_epochs
+    params.lr_batches = t.lr_batches
+    params.warm_step = t.warm_step
+    params.use_fp16 = t.use_fp16
+    params.simple_loss_scale = t.simple_loss_scale
+    params.prune_range = t.prune_range
+    params.lm_scale = t.lm_scale
+    params.am_scale = t.am_scale
+    params.spec_aug_time_warp_factor = 80
+    params.batch_idx_train = 0
+    return params
+
+
+def _call_model_forward(model, feature, feature_lens, y, params, is_training: bool):
+    """Call icefall Zipformer model.forward while staying resilient to minor upstream kwarg changes."""
+    sig = inspect.signature(model.forward)
+    kwargs: dict[str, Any] = {
+        "x": feature,
+        "x_lens": feature_lens,
+        "y": y,
+        "prune_range": params.prune_range,
+        "am_scale": params.am_scale,
+        "lm_scale": params.lm_scale,
+    }
+    if "use_cr_ctc" in sig.parameters:
+        kwargs["use_cr_ctc"] = False
+    if "use_spec_aug" in sig.parameters:
+        kwargs["use_spec_aug"] = False
+
+    outputs = model(**kwargs)
+    if isinstance(outputs, tuple):
+        simple_loss = outputs[0]
+        pruned_loss = outputs[1]
+        ctc_loss = outputs[2] if len(outputs) > 2 else None
+    else:
+        raise RuntimeError(f"Unexpected Zipformer model output type: {type(outputs)}")
+    return simple_loss, pruned_loss, ctc_loss
+
+
+def _compute_total_loss(simple_loss, pruned_loss, ctc_loss, params, batch_idx_train: int):
+    warm_step = max(1, int(params.warm_step))
+    s = float(params.simple_loss_scale)
+    simple_scale = s if batch_idx_train >= warm_step else 1.0 - (batch_idx_train / warm_step) * (1.0 - s)
+    pruned_scale = 1.0 if batch_idx_train >= warm_step else 0.1 + 0.9 * (batch_idx_train / warm_step)
+
+    loss = 0.0
+    if params.use_transducer:
+        loss = loss + simple_scale * simple_loss + pruned_scale * pruned_loss
+    if params.use_ctc and ctc_loss is not None:
+        loss = loss + 0.3 * ctc_loss
+    return loss
+
+
+def _prune_local_checkpoints(exp_dir: Path, keep_last_k: int, protected: set[Path]) -> None:
+    if keep_last_k <= 0:
+        return
+    ckpts = sorted(
+        (p for p in exp_dir.glob("checkpoint-step-*.pt") if p not in protected),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old_ckpt in ckpts[keep_last_k:]:
+        logger.info("Removing old local checkpoint %s", old_ckpt)
+        old_ckpt.unlink(missing_ok=True)
+
+
+def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
+    """Main offline Zipformer finetuning orchestration loop with MinIO auto-resume and W&B logging."""
+    import k2
+    import sentencepiece as spm
+    import torch
+    from torch.cuda.amp import GradScaler, autocast
+
+    icefall_dir = Path(cfg.icefall_dir)
+    _ensure_icefall_on_path(icefall_dir)
+    import train as icefall_train
+    from icefall.optim import Eden, ScaledAdam
+
+    work_dir = Path(cfg.work_dir)
+    exp_dir = work_dir / "exp" / cfg.experiment_name
+    base_cache_dir = work_dir / "base_model"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+
+    torch.manual_seed(cfg.training.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    logger.info("Running Zipformer offline finetune on device=%s", device)
+
+    # 1. Pull Lhotse Shar dataset + base pretrained English Zipformer from Hugging Face
+    if not skip_download:
+        download_shar_dataset(cfg.data)
+    base_artifacts = download_base_model(cfg.base_model, base_cache_dir)
+
+    sp = spm.SentencePieceProcessor()
+    sp.load(str(base_artifacts.bpe_model_path))
+    casing = _detect_bpe_casing(sp)
+    logger.info("Loaded BPE model (%d pieces, detected casing=%s)", sp.get_piece_size(), casing)
+
+    # 2. Initialize MinIO store & check for previous checkpoint to auto-resume
+    minio_store: Optional[MinioCheckpointStore] = None
+    latest_state: Optional[LatestState] = None
+    if cfg.minio.is_configured:
+        minio_store = MinioCheckpointStore(cfg.minio)
+        minio_store.ensure_bucket()
+        latest_state = minio_store.get_latest_state()
+        if latest_state:
+            logger.info(
+                "Found existing MinIO checkpoint to resume: %s (epoch=%d, step=%d)",
+                latest_state.checkpoint_key,
+                latest_state.epoch,
+                latest_state.global_step,
+            )
+    else:
+        logger.warning("MinIO is not configured; checkpoints will only be saved locally in %s", exp_dir)
+
+    # 3. Initialize W&B (reusing previous wandb_run_id if resuming from MinIO!)
+    tracker = WandbTracker(cfg, resume_run_id=latest_state.wandb_run_id if latest_state else None)
+
+    # 4. Build icefall Zipformer model, ScaledAdam optimizer, Eden scheduler
+    params = _build_icefall_params(cfg, sp, exp_dir)
+    model = icefall_train.get_model(params)
+    num_params = sum(p.numel() for p in model.parameters())
+    logger.info("Zipformer model initialized: %.2fM parameters", num_params / 1e6)
+
+    optimizer = ScaledAdam(
+        icefall_train.get_parameter_groups_with_lrs(model, lr=params.base_lr, include_names=True),
+        lr=params.base_lr,
+        clipping_scale=2.0,
+    )
+    scheduler = Eden(optimizer, params.lr_batches, params.lr_epochs)
+    scaler = GradScaler(enabled=(cfg.training.use_fp16 and device.type == "cuda"))
+
+    start_epoch = 1
+    global_step = 0
+    batch_idx_train = 0
+    best_valid_loss = float("inf")
+
+    if latest_state is not None and minio_store is not None:
+        local_resume_path = exp_dir / latest_state.checkpoint_filename
+        minio_store.download_checkpoint(latest_state.checkpoint_key, local_resume_path)
+        ckpt = torch.load(local_resume_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["model"], strict=True)
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        if "scheduler" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler"])
+        if "grad_scaler" in ckpt and ckpt["grad_scaler"] is not None:
+            scaler.load_state_dict(ckpt["grad_scaler"])
+        start_epoch = int(ckpt.get("epoch", latest_state.epoch))
+        global_step = int(ckpt.get("global_step", latest_state.global_step))
+        batch_idx_train = int(ckpt.get("batch_idx_train", latest_state.batch_idx_train))
+        if latest_state.best_valid_loss is not None:
+            best_valid_loss = float(latest_state.best_valid_loss)
+        logger.info(
+            "Resumed full training state from %s (epoch=%d, step=%d, best_valid_loss=%.4f)",
+            local_resume_path.name,
+            start_epoch,
+            global_step,
+            best_valid_loss,
+        )
+    else:
+        logger.info("Loading pretrained English Zipformer weights from %s", base_artifacts.checkpoint_path)
+        base_ckpt = torch.load(base_artifacts.checkpoint_path, map_location="cpu", weights_only=False)
+        state_dict = base_ckpt["model"] if "model" in base_ckpt else base_ckpt
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        logger.info(
+            "Pretrained weights loaded (missing=%d, unexpected=%d)",
+            len(missing),
+            len(unexpected),
+        )
+
+    model.to(device)
+    train_loader, valid_loader = build_shar_dataloaders(cfg.data, seed=cfg.training.seed)
+
+    # Graceful shutdown hook for Colab preemption / KeyboardInterrupt
+    stop_requested = {"flag": False}
+
+    def _handle_stop(signum, _frame):
+        logger.warning("Received signal %s; saving emergency checkpoint before exit...", signum)
+        stop_requested["flag"] = True
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+
+    def _save_and_sync(epoch: int, is_best: bool = False, tag: Optional[str] = None) -> Path:
+        filename = tag or f"checkpoint-step-{global_step:07d}.pt"
+        ckpt_path = exp_dir / filename
+        torch.save(
+            {
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "grad_scaler": scaler.state_dict(),
+                "epoch": epoch,
+                "global_step": global_step,
+                "batch_idx_train": batch_idx_train,
+                "best_valid_loss": best_valid_loss if best_valid_loss < float("inf") else None,
+            },
+            ckpt_path,
+        )
+        logger.info("Saved local checkpoint %s", ckpt_path)
+        if minio_store is not None:
+            minio_store.upload_checkpoint(
+                ckpt_path,
+                epoch=epoch,
+                global_step=global_step,
+                batch_idx_train=batch_idx_train,
+                best_valid_loss=best_valid_loss if best_valid_loss < float("inf") else None,
+                is_best=is_best,
+                wandb_run_id=tracker.run_id,
+                keep_last_k=cfg.training.keep_last_k_remote,
+            )
+        _prune_local_checkpoints(
+            exp_dir,
+            keep_last_k=cfg.training.keep_last_k_local,
+            protected={ckpt_path},
+        )
+        return ckpt_path
+
+    def _evaluate_valid() -> dict[str, float]:
+        model.eval()
+        total_loss = 0.0
+        total_simple = 0.0
+        total_pruned = 0.0
+        total_frames = 0
+        with torch.no_grad():
+            for batch in valid_loader:
+                feature = batch["inputs"].to(device)
+                supervisions = batch["supervisions"]
+                feature_lens = supervisions["num_frames"].to(device)
+                texts = [_normalize_text(t, casing) for t in supervisions["text"]]
+                y_ids = sp.encode(texts, out_type=int)
+                y = k2.RaggedTensor(y_ids).to(device)
+                with autocast(enabled=(cfg.training.use_fp16 and device.type == "cuda")):
+                    s_loss, p_loss, c_loss = _call_model_forward(
+                        model, feature, feature_lens, y, params, is_training=False
+                    )
+                    loss = _compute_total_loss(s_loss, p_loss, c_loss, params, batch_idx_train)
+                frames = int(feature_lens.sum().item())
+                total_loss += float(loss.item())
+                total_simple += float(s_loss.item())
+                total_pruned += float(p_loss.item())
+                total_frames += max(1, frames)
+        model.train()
+        return {
+            "valid/loss": total_loss / max(1, total_frames),
+            "valid/simple_loss": total_simple / max(1, total_frames),
+            "valid/pruned_loss": total_pruned / max(1, total_frames),
+        }
+
+    last_save_time = time.monotonic()
+    save_interval_sec = cfg.training.save_every_n_minutes * 60
+
+    try:
+        for epoch in range(start_epoch, cfg.training.num_epochs + 1):
+            model.train()
+            scheduler.step_epoch(epoch - 1)
+            logger.info("=== Starting Epoch %d / %d ===", epoch, cfg.training.num_epochs)
+
+            for batch in train_loader:
+                if stop_requested["flag"]:
+                    _save_and_sync(epoch=epoch)
+                    return
+
+                feature = batch["inputs"].to(device)
+                supervisions = batch["supervisions"]
+                feature_lens = supervisions["num_frames"].to(device)
+                texts = [_normalize_text(t, casing) for t in supervisions["text"]]
+                y_ids = sp.encode(texts, out_type=int)
+                if any(len(seq) == 0 for seq in y_ids):
+                    continue
+                y = k2.RaggedTensor(y_ids).to(device)
+
+                optimizer.zero_grad()
+                with autocast(enabled=(cfg.training.use_fp16 and device.type == "cuda")):
+                    s_loss, p_loss, c_loss = _call_model_forward(
+                        model, feature, feature_lens, y, params, is_training=True
+                    )
+                    loss = _compute_total_loss(s_loss, p_loss, c_loss, params, batch_idx_train)
+
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+
+                batch_idx_train += 1
+                global_step += 1
+                scheduler.step_batch(batch_idx_train)
+
+                frames = max(1, int(feature_lens.sum().item()))
+                if global_step % cfg.training.log_interval == 0:
+                    cur_lr = float(max(scheduler.get_last_lr()))
+                    metrics = {
+                        "train/loss": float(loss.item()) / frames,
+                        "train/simple_loss": float(s_loss.item()) / frames,
+                        "train/pruned_loss": float(p_loss.item()) / frames,
+                        "train/lr": cur_lr,
+                        "train/epoch": epoch,
+                    }
+                    logger.info(
+                        "epoch=%d step=%d loss=%.4f simple=%.4f pruned=%.4f lr=%.6f",
+                        epoch,
+                        global_step,
+                        metrics["train/loss"],
+                        metrics["train/simple_loss"],
+                        metrics["train/pruned_loss"],
+                        cur_lr,
+                    )
+                    tracker.log(metrics, step=global_step)
+
+                # Periodic validation
+                is_best = False
+                if global_step % cfg.training.valid_interval == 0:
+                    valid_metrics = _evaluate_valid()
+                    val_loss = valid_metrics["valid/loss"]
+                    logger.info("Validation @ step=%d: valid/loss=%.4f", global_step, val_loss)
+                    tracker.log(valid_metrics, step=global_step)
+                    if val_loss < best_valid_loss:
+                        best_valid_loss = val_loss
+                        is_best = True
+                        tracker.log_summary({"best_valid_loss": best_valid_loss})
+
+                # Periodic checkpoint + MinIO sync (by step, time, or new best)
+                elapsed = time.monotonic() - last_save_time
+                if (
+                    is_best
+                    or (global_step % cfg.training.save_every_n_steps == 0)
+                    or (save_interval_sec > 0 and elapsed >= save_interval_sec)
+                ):
+                    _save_and_sync(epoch=epoch, is_best=is_best)
+                    last_save_time = time.monotonic()
+
+            # End-of-epoch validation and checkpoint sync
+            valid_metrics = _evaluate_valid()
+            val_loss = valid_metrics["valid/loss"]
+            is_best = val_loss < best_valid_loss
+            if is_best:
+                best_valid_loss = val_loss
+                tracker.log_summary({"best_valid_loss": best_valid_loss})
+            tracker.log({**valid_metrics, "train/epoch": epoch}, step=global_step)
+            logger.info("End of epoch %d: valid/loss=%.4f (best=%.4f)", epoch, val_loss, best_valid_loss)
+            _save_and_sync(epoch=epoch, is_best=is_best, tag=f"epoch-{epoch}.pt")
+            last_save_time = time.monotonic()
+    except KeyboardInterrupt:
+        logger.warning("Training interrupted by user; saving checkpoint to MinIO...")
+        _save_and_sync(epoch=epoch if "epoch" in locals() else start_epoch)
+    finally:
+        tracker.finish()

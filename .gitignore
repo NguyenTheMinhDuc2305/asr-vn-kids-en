@@ -1,0 +1,42 @@
+# Byte-compiled / Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local secrets & credentials
+.env
+.env.*
+!.env.example
+
+# Training artifacts, datasets, models, logs
+/data/
+/exp/
+/checkpoints/
+/onnx_exports/
+/downloads/
+/third_party/
+/wandb/
+*.pt
+*.pth
+*.onnx
+*.tar
+*.wav
+*.flac
+*.mp3
+*.jsonl.gz
+
+# Notebook checkpoints & filled local copies
+.ipynb_checkpoints/
+notebooks/*_local.ipynb
+notebooks/*_secrets.ipynb

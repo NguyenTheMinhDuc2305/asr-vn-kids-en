@@ -1,0 +1,109 @@
+# Offline Zipformer RNN-T Finetuning Config (Vietnamese Children English ASR)
+# Architecture matches BoxSpeech (k2-fsa/icefall Zipformer Transducer -> sherpa-onnx)
+
+experiment_name: "zipformer-en-vn-kids-v1"
+work_dir: "/content/work"
+icefall_dir: "/content/third_party/icefall"
+
+# Pretrained English offline Zipformer checkpoint on Hugging Face
+# Options:
+#   - "yfyeung/icefall-asr-gigaspeech-zipformer-2023-10-17"   (GigaSpeech, diverse accents/domains, ~65.5M)
+#   - "Zengwei/icefall-asr-librispeech-zipformer-2023-05-15"  (LibriSpeech, clean/other English, ~65.5M)
+base_model:
+  hf_repo_id: "yfyeung/icefall-asr-gigaspeech-zipformer-2023-10-17"
+  bpe_model_path: "data/lang_bpe_500/bpe.model"
+  tokens_path: "data/lang_bpe_500/tokens.txt"
+  # Leave null to auto-discover exp/pretrained*.pt in the HF repo
+  checkpoint_path: null
+
+# Lhotse Shar dataset hosted on Hugging Face Hub
+data:
+  hf_dataset_repo: "YOUR_ORG/vn-kids-en-shar"
+  hf_revision: "main"
+  local_dir: "/content/data/shar"
+  train_subdir: "train"
+  valid_subdir: "valid"
+  test_subdir: "test"
+  sampling_rate: 16000
+  min_duration: 0.5
+  max_duration_cut: 20.0
+  # Batching & augmentation (tuned for Colab T4 16GB VRAM)
+  max_duration_batch: 180.0
+  valid_max_duration_batch: 180.0
+  num_workers: 2
+  enable_spec_aug: true
+  enable_speed_perturb: true
+  # Set true if your Shar tarballs already contain precomputed fbank features;
+  # false if they contain raw recordings (features will be extracted on-the-fly).
+  precomputed_features: false
+
+# Zipformer Offline Model Architecture (must match base_model!)
+model:
+  causal: false
+  use_transducer: true
+  use_ctc: false
+  num_encoder_layers: "2,2,3,4,3,2"
+  downsampling_factor: "1,2,4,8,4,2"
+  feedforward_dim: "512,768,1024,1536,1024,768"
+  num_heads: "4,4,4,8,4,4"
+  encoder_dim: "192,256,384,512,384,256"
+  query_head_dim: "32"
+  value_head_dim: "12"
+  pos_head_dim: "4"
+  pos_dim: 48
+  encoder_unmasked_dim: "192,192,256,256,256,192"
+  cnn_module_kernel: "31,31,15,15,15,31"
+  decoder_dim: 512
+  joiner_dim: 512
+  context_size: 2
+
+# Finetuning hyperparameters
+training:
+  num_epochs: 15
+  base_lr: 0.0025
+  lr_epochs: 3.5
+  lr_batches: 5000
+  warm_step: 200
+  use_fp16: true
+  simple_loss_scale: 0.5
+  prune_range: 5
+  lm_scale: 0.25
+  am_scale: 0.0
+  log_interval: 25
+  valid_interval: 500
+  # Periodic checkpointing for safe Colab session resume
+  save_every_n_steps: 500
+  save_every_n_minutes: 20
+  keep_last_k_local: 2
+  keep_last_k_remote: 5
+  seed: 42
+
+# MinIO (S3-compatible) checkpoint & ONNX artifact storage
+minio:
+  endpoint: ""             # e.g. "https://minio.your-domain.com"
+  access_key: ""
+  secret_key: ""
+  bucket: "asr-training"
+  prefix: "zipformer-en-vn-kids-v1"
+  region: "us-east-1"
+  verify_ssl: true
+
+# Weights & Biases experiment tracking (auto-resumes same run across Colab sessions)
+wandb:
+  enabled: true
+  project: "asr-vn-kids-en"
+  entity: null
+  run_name: "zipformer-offline-v1"
+  tags:
+    - "zipformer"
+    - "offline"
+    - "vn-kids-en"
+    - "lhotse-shar"
+
+# ONNX Export & Quantization (sherpa-onnx compatible)
+export:
+  avg_checkpoints: 3
+  quantize_int8: true
+  opset_version: 14
+  output_dir: "/content/work/onnx_export"
+  upload_to_minio: true
