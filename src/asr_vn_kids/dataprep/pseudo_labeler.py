@@ -83,8 +83,13 @@ def _preload_cuda12_libs() -> list[str]:
         "libcublasLt.so.12",
         "libcublas.so.12",
         "libcudnn.so.9",
+        "libcudnn_graph.so.9",
         "libcudnn_ops.so.9",
         "libcudnn_cnn.so.9",
+        "libcudnn_adv.so.9",
+        "libcudnn_heuristic.so.9",
+        "libcudnn_engines_precompiled.so.9",
+        "libcudnn_engines_runtime_compiled.so.9",
     )
     loaded: list[str] = []
     for name in target_names:
@@ -250,22 +255,26 @@ class OnnxParakeetTeacher:
         if not waveforms:
             return []
         try:
-            # onnx-asr supports batch recognition of numpy arrays directly
-            texts = self.model.recognize(waveforms, sample_rate=sampling_rate)
+            texts = self.model.recognize(
+                [np.ascontiguousarray(w, dtype=np.float32) for w in waveforms],
+                sample_rate=sampling_rate,
+            )
             if isinstance(texts, str):
-                texts = [texts]
-            return [TeacherPrediction(raw_text=(t or "").strip()) for t in texts]
-        except TypeError:
-            # Fallback for single-item or file-path API across onnx-asr versions
+                texts_list = [texts]
+            else:
+                texts_list = list(texts)
+            return [TeacherPrediction(raw_text=(str(t) if t else "").strip()) for t in texts_list]
+        except Exception:
             preds: list[TeacherPrediction] = []
             with tempfile.TemporaryDirectory(prefix="onnx_asr_") as td:
                 td_path = Path(td)
                 for idx, wav in enumerate(waveforms):
+                    arr = np.ascontiguousarray(wav, dtype=np.float32)
                     try:
-                        text = self.model.recognize(wav, sample_rate=sampling_rate)
+                        text = self.model.recognize(arr, sample_rate=sampling_rate)
                     except Exception:
                         wav_file = td_path / f"{idx}.wav"
-                        sf.write(str(wav_file), wav, sampling_rate, subtype="PCM_16")
+                        sf.write(str(wav_file), arr, sampling_rate, subtype="PCM_16")
                         text = self.model.recognize(str(wav_file))
                     preds.append(TeacherPrediction(raw_text=(str(text) if text else "").strip()))
             return preds
