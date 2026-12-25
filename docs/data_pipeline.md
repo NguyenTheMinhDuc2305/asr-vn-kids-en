@@ -136,31 +136,43 @@ flowchart TD
 
 ---
 
-### Giai đoạn B — Gán nhãn, Cân bằng & Đóng gói Lhotse Shar (Bước 4 → Bước 6)
+### Giai đoạn B — Ghép câu, Gán nhãn 2-Teacher, Cân bằng & Đóng gói Lhotse Shar (Bước 3.5 → Bước 6)
 
-#### Bước 4: Consensus Pseudo-Labeling (2 Teacher) + Gold Set duyệt tay
-- **Tập `valid` (~2 giờ) & `test` (~2–5 giờ):**
-  - Chạy Teacher tạo bản nháp → **bắt buộc rà soát/chỉnh tay (Gold Set)** để làm thước đo WER chuẩn cho toàn bộ dự án.
-- **Tập `train`:**
-  - Chạy **2 model Teacher độc lập** trên từng segment:
-    - **Teacher 1:** `Whisper-large-v3` (hoặc `faster-whisper large-v3`, `language="en"`, tắt hallucination trên im lặng).
-    - **Teacher 2:** `NVIDIA Parakeet-TDT-0.6B` / `Canary` (hoặc `Gemini Audio`).
-  - Chuẩn hóa text cả 2 đầu ra (bỏ dấu câu, chữ thường/hoa đồng nhất, chuẩn hóa số sang chữ, bỏ dấu tiếng Việt ở tên riêng như `Ha Noi`, `Nghe An`).
-  - **Lọc ngôn ngữ tiếng Anh (Language ID):** Loại bỏ các đoạn hội thoại **tiếng Việt ngoài lề** đầu/cuối video (kiểu *"Mẹ quay chưa"*, *"Nào..."*) bằng cách chỉ giữ các đoạn có `detected_language == "en"` và `lang_prob >= 0.75`.
-  - Tính độ lệch **`teacher_wer`** giữa Teacher 1 & Teacher 2:
-    - **Giữ (`labeled_ok`)** khi `teacher_wer <= 0.12` (12%) và số từ ≥ 2 và tốc độ nói hợp lý (`0.5 <= words_per_sec <= 5.5`).
-    - **Loại (`rejected_consensus`)** khi 2 teacher phiên âm khác nhau nhiều (dấu hiệu học sinh đọc quá biến dạng không nhận diện được, tiếng Việt chen ngang, hoặc nhiễu nặng).
+Toàn bộ Giai đoạn B chạy trên **Colab GPU** thông qua [colab_label_data.ipynb](../notebooks/colab_label_data.ipynb) và script [run_dataprep_stage4_6.py](../scripts/run_dataprep_stage4_6.py):
 
-#### Bước 5: Giảm thiên lệch Template & Trộn dữ liệu tiếng Anh mở
-- **Template Capping:** Giới hạn tối đa số lần xuất hiện của các câu khung lặp lại quá nhiều (*"thank you for listening"*, *"that is all"*, *"goodbye"*, *"hi i am..."*, *"this is a cup"*) — ví dụ tối đa 50–100 lần mỗi câu khung trong 50 giờ train để model tập trung học thân bài đa dạng.
-- **Data Mixing (chống Catastrophic Forgetting):**
-  - **75–80%:** Audio sạch trẻ em Việt Nam từ `edupia_ai`.
-  - **20–25%:** Audio tiếng Anh thương mại mở (**Speechocean762** — CC-BY 4.0 + **LibriSpeech / Common Voice EN** — CC-BY 4.0 / CC0).
+#### Bước 3.5: Ghép đoạn câu ngắn liên tiếp (Segment Stitching)
+- Dựa trên `doc_id`, `source_start_sec`, `source_end_sec` đã lưu sẵn trong `cuts.*.jsonl.gz`, ghép các segment liên tiếp cùng 1 bài có khoảng nghỉ `gap <= 0.85s` thành câu hoàn chỉnh (tối đa `14.0s`, chèn khoảng nghỉ mượt/crossfade 10ms tránh tiếng click).
+- **Không** ghép `free_trial_video_service` để tránh trộn lượt phụ huynh mớm bài với giọng học sinh.
+- *Lưu ý cho các lô lấy dữ liệu tương lai (`v2`, `v3`):* Tham số mặc định trong `audio_cleaner.py` đã được nới lên `vad_min_silence_sec = 0.45s`, `merge_gap_sec = 0.80s` để hạn chế cắt ngắn ngay từ Bước 3.
 
-#### Bước 6: Đóng gói Incremental Lhotse Shar & Push lên Hugging Face Hub
-- Dùng `lhotse` đóng gói từng split thành các shard `.tar` (`fields={"recording": "flac"}`, `shard_size = 2000` cuts/shard, ~150–250 MB/shard).
-- Đánh số nối tiếp từ `shard_end_idx + 1` trong bảng `batches` của `registry.sqlite`.
-- Đẩy shard mới lên repo Hugging Face Dataset (private) và tạo Git Tag (`v1-50h`, `v2-200h`, ...).
+#### Bước 4: Consensus Pseudo-Labeling (2 Teacher) + Language ID + Auto-Resume qua MinIO
+- **2 model Teacher độc lập chạy trên GPU:**
+  - **Teacher 1:** `faster-whisper` (`large-v3-turbo`, tự động phát hiện ngôn ngữ `language=None`, `condition_on_previous_text=False`).
+  - **Teacher 2:** `NVIDIA Parakeet-TDT-0.6B-v2` qua `onnx-asr` (`nemo-parakeet-tdt-0.6b-v2`, chỉ ~1.2 GB VRAM, không xung đột dependency như NeMo; hỗ trợ thêm backend `nemo_parakeet` và `hf_asr`).
+- **Chuẩn hóa text khớp BPE 500 token ALL-UPPERCASE của Zipformer tiếng Anh:**
+  - **Toàn bộ câu (cả từ thường lẫn tên riêng) đều đưa về CHỮ IN HOA ĐỒNG NHẤT** (vì `data/lang_bpe_500/bpe.model` của GigaSpeech/LibriSpeech không có chữ thường).
+  - Bỏ dấu tiếng Việt (map chuẩn `Đ/đ → D`): `Hà Nội → HA NOI`, `Đà Nẵng → DA NANG`.
+  - Đổi số, giờ, số thứ tự sang chữ (`7:30 → SEVEN THIRTY`, `1st → FIRST`).
+  - Khi tính `teacher_wer`, chuẩn hóa đồng nhất từ viết tắt (`I'M == I AM`), Anh–Mỹ (`FAVOURITE == FAVORITE`) và địa danh ghép (`HANOI == HA NOI`, `VIET NAM == VIETNAM`) để tránh loại oan.
+  - Vẫn lưu song song trường `raw_text` gốc từ Whisper trong metadata để tham khảo nếu cần hậu xử lý dấu câu/viết hoa sau này.
+- **Các cửa lọc chất lượng:**
+  - **Lọc ngôn ngữ tiếng Anh (Language ID):** Loại các đoạn tiếng Việt ngoài lề (`detected_lang != "en"` hoặc `lang_prob < 0.75`).
+  - **Lọc Whisper hallucination:** Loại các mẫu ảo giác kinh điển (`THANKS FOR WATCHING`, lặp từ liên tiếp...).
+  - **Tốc độ nói & độ dài:** `words >= 2`, `0.5 <= words_per_sec <= 5.5`.
+  - **Đồng thuận 2 Teacher:** Giữ (`labeled_ok`) khi `teacher_wer <= 0.12` (12%).
+- **Auto-resume theo từng shard qua MinIO:** Xong shard nào lưu ngay `stage4_labels/<split>/labels.<XXXXXX>.jsonl.gz` lên MinIO; nếu Colab hết session, chạy lại tự bỏ qua shard đã làm xong.
+
+#### Bước 5: Cắt trần Template, Trộn 20% Tiếng Anh mở & Xuất CSV Duyệt Gold Set
+- **Template Capping (chỉ trên `train`):** Giới hạn tối đa `80` lần cho mỗi câu khung lặp lại (*"THANK YOU FOR LISTENING"*, *"THAT IS ALL"*, *"GOODBYE"*...), ưu tiên giữ đa dạng `speaker_hash`, `teacher_wer` thấp nhất và `snr_db` cao nhất.
+- **Data Mixing (chỉ trên `train`, chống Catastrophic Forgetting):**
+  - **80%:** Audio sạch trẻ em Việt Nam từ `edupia_ai`.
+  - **20%:** Audio tiếng Anh thương mại mở **CC-BY 4.0** (`mispeech/speechocean762` + `openslr/librispeech_asr` `train.100`).
+  - `valid` và `test` giữ **100% học sinh Việt Nam**.
+- **Gold Set Review CSV:** Tự động xuất `valid_gold_review.csv` và `test_gold_review.csv` lên MinIO; sau khi duyệt tay có thể chạy lại `--stages mix_publish --valid-gold-csv ... --test-gold-csv ...` mà không cần chạy lại GPU Bước 4.
+
+#### Bước 6: Đóng gói Lhotse Shar Chuẩn Train & Push lên Private Hugging Face Repo
+- Đóng gói từng split thành `cuts.<XXXXXX>.jsonl.gz` (có đầy đủ `supervisions[0].text`) + `recording.<XXXXXX>.tar` đúng thứ tự 1-1.
+- Đẩy lên repo **PRIVATE** tách biệt (`<user>/vn-kids-en-asr-shar-labeled`, tag `v1-50h-labeled`) để không ghi đè kho audio thô Stage 1–3 (`vn-kids-en-asr-shar`).
 
 ---
 
@@ -175,7 +187,7 @@ flowchart TD
 | `sample_rate` / `format` | `16000 Hz`, mono, `FLAC` | Chuẩn đầu vào Zipformer & Lhotse Shar |
 | `min_mean_db` | `-35.0 dB` | Lọc audio quá nhỏ / thì thầm / im lặng |
 | `max_clip_ratio` | `0.02` (2%) | Lọc audio bị rè/vỡ tiếng nặng |
-| `vad_min_silence_sec` / `merge_gap_sec` | `0.30 s` / `0.25 s` | Tách gọn theo nhịp nghỉ câu, tránh dính cục 15s |
+| `vad_min_silence_sec` / `merge_gap_sec` | `0.45 s` / `0.80 s` | Giữ trọn câu khi trẻ ngập ngừng nhẹ, tránh cắt vụn |
 | `vad_segment_min_sec` / `max_sec` | `1.5 s` / `15.0 s` | Cắt tại điểm năng lượng thấp nhất nếu >15s |
 | `min_snr_db` | `10.0 dB` | Lọc đoạn tạp âm nền quá lớn / rè mờ |
 | `download_workers` | `4` | Số luồng tải + `ffmpeg` song song |

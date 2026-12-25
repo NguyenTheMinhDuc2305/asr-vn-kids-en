@@ -28,6 +28,14 @@ onnx = [
     "jiwer>=3.0.4",
     "soundfile>=0.12.1",
 ]
+label = [
+    "hf-transfer>=0.1.8",
+    "faster-whisper>=1.1.0",
+    "onnx-asr[hub]>=0.7.0",
+    "datasets>=2.20.0",
+    "soundfile>=0.12.1",
+    "numpy>=1.26.0",
+]
 dev = [
     "pytest>=8.2.0",
     "ruff>=0.6.0",
