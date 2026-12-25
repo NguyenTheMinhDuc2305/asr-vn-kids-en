@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import ctypes
 import gzip
 import io
 import json
 import logging
 import os
 import shutil
+import site
+import sys
 import tarfile
 import tempfile
 import time
@@ -58,6 +61,45 @@ class ASRTeacher(Protocol):
         ...
 
 
+def _preload_cuda12_libs() -> list[str]:
+    """Preload pip-installed CUDA 12 shared libs (cublas/cudnn) via RTLD_GLOBAL for ctranslate2.
+
+    Colab runtimes on newer CUDA (e.g. CUDA 13) may not have `libcublas.so.12` in `/usr/lib`,
+    even when `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` are installed in site-packages.
+    """
+    if sys.platform != "linux":
+        return []
+    candidate_roots: list[Path] = []
+    for sp in site.getsitepackages():
+        nvidia_dir = Path(sp) / "nvidia"
+        if nvidia_dir.exists():
+            candidate_roots.extend(nvidia_dir.glob("*/lib"))
+    for p in (Path("/usr/local/cuda-12/lib64"), Path("/usr/local/cuda/lib64")):
+        if p.exists():
+            candidate_roots.append(p)
+
+    # Load order matters: libcublasLt before libcublas; cudnn core before ops/cnn
+    target_names = (
+        "libcublasLt.so.12",
+        "libcublas.so.12",
+        "libcudnn.so.9",
+        "libcudnn_ops.so.9",
+        "libcudnn_cnn.so.9",
+    )
+    loaded: list[str] = []
+    for name in target_names:
+        for root in candidate_roots:
+            so_path = root / name
+            if so_path.exists():
+                try:
+                    ctypes.CDLL(str(so_path), mode=ctypes.RTLD_GLOBAL)
+                    loaded.append(str(so_path))
+                    break
+                except OSError:
+                    continue
+    return loaded
+
+
 class FasterWhisperTeacher:
     """Teacher 1: faster-whisper (large-v3-turbo / large-v3) with Language ID & no-speech detection."""
 
@@ -68,6 +110,9 @@ class FasterWhisperTeacher:
         compute_type: str = "auto",
         beam_size: int = 5,
     ) -> None:
+        loaded_libs = _preload_cuda12_libs()
+        if loaded_libs:
+            logger.info("Preloaded CUDA 12 libraries for faster-whisper: %d lib(s)", len(loaded_libs))
         from faster_whisper import WhisperModel
 
         resolved_device = device
