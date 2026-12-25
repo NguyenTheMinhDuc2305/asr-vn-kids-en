@@ -4,6 +4,8 @@ import gzip
 import io
 import json
 import logging
+import os
+import shutil
 import tarfile
 import tempfile
 import time
@@ -125,6 +127,47 @@ class FasterWhisperTeacher:
         return results
 
 
+def _materialize_hf_onnx_symlinks(hf_hub_cache: Optional[Path] = None) -> int:
+    """Replace symlinks with hardlinks/copies in cached onnx-asr HF snapshot dirs.
+
+    Works around ONNX Runtime >=1.24 rejecting external `.onnx.data` weights when
+    `encoder-model.onnx` and `encoder-model.onnx.data` are symlinks resolving to
+    different Hugging Face blob subdirectories.
+    """
+    if hf_hub_cache is None:
+        env_hub = os.getenv("HF_HUB_CACHE")
+        env_home = os.getenv("HF_HOME")
+        if env_hub:
+            hf_hub_cache = Path(env_hub)
+        elif env_home:
+            hf_hub_cache = Path(env_home) / "hub"
+        else:
+            hf_hub_cache = Path.home() / ".cache" / "huggingface" / "hub"
+
+    if not hf_hub_cache.exists():
+        return 0
+
+    fixed = 0
+    for model_dir in hf_hub_cache.glob("models--istupakov--*"):
+        snapshots_dir = model_dir / "snapshots"
+        if not snapshots_dir.exists():
+            continue
+        for entry in snapshots_dir.rglob("*"):
+            if not entry.is_symlink():
+                continue
+            target = entry.resolve()
+            if not target.is_file():
+                continue
+            tmp = entry.with_name(entry.name + ".mat.tmp")
+            try:
+                os.link(target, tmp)
+            except OSError:
+                shutil.copy2(target, tmp)
+            tmp.replace(entry)
+            fixed += 1
+    return fixed
+
+
 class OnnxParakeetTeacher:
     """Teacher 2 (Default): NVIDIA Parakeet-TDT-0.6B-v2 via onnx-asr (zero NeMo conflicts, ~1.2GB VRAM)."""
 
@@ -142,7 +185,17 @@ class OnnxParakeetTeacher:
         )
         self.name = f"onnx-asr:{model_name}"
         logger.info("Loading Teacher 2 (%s) with providers=%s", self.name, providers)
-        self.model = onnx_asr.load_model(model_name, providers=providers)
+        try:
+            self.model = onnx_asr.load_model(model_name, providers=providers)
+        except Exception as exc:
+            if "External data path" not in str(exc):
+                raise
+            fixed = _materialize_hf_onnx_symlinks()
+            logger.warning(
+                "ONNX Runtime rejected HF cache symlinks; materialized %d file(s) in-place and retrying...",
+                fixed,
+            )
+            self.model = onnx_asr.load_model(model_name, providers=providers)
 
     def transcribe_batch(
         self,
