@@ -57,13 +57,13 @@ model:
   joiner_dim: 512
   context_size: 2
 
-# Finetuning hyperparameters (tuned for ~20.2h = ~60.6h speed-perturbed Lhotse Shar on Colab T4)
+# Finetuning hyperparameters (20.2h train with on-the-fly 0.9x/1.0x/1.1x PerturbSpeed on Colab T4)
 training:
-  num_epochs: 12
+  num_epochs: 25
   base_lr: 0.0025
-  lr_epochs: 6.0
+  lr_epochs: 10.0
   lr_batches: 2500
-  warm_step: 300
+  warm_step: 250
   use_fp16: true
   simple_loss_scale: 0.5
   prune_range: 5

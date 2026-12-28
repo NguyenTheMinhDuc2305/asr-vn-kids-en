@@ -25,6 +25,7 @@ def build_shar_dataloaders(data_cfg: DataConfig, seed: int = 42):
         PrecomputedFeatures,
         SpecAugment,
     )
+    from lhotse.dataset.cut_transforms import PerturbSpeed
     from torch.utils.data import DataLoader
 
     root = Path(data_cfg.local_dir)
@@ -63,8 +64,9 @@ def build_shar_dataloaders(data_cfg: DataConfig, seed: int = 42):
         shuffle_shards=False,
     ).filter(_filter_cut)
 
+    cut_transforms = []
     if data_cfg.enable_speed_perturb and not use_precomputed:
-        train_cuts = train_cuts.perturb_speed(0.9) + train_cuts + train_cuts.perturb_speed(1.1)
+        cut_transforms.append(PerturbSpeed(factors=[0.9, 1.1], p=0.67))
 
     if use_precomputed:
         input_strategy = PrecomputedFeatures()
@@ -92,6 +94,7 @@ def build_shar_dataloaders(data_cfg: DataConfig, seed: int = 42):
 
     train_dataset = K2SpeechRecognitionDataset(
         input_strategy=input_strategy,
+        cut_transforms=cut_transforms,
         input_transforms=input_transforms,
         return_cuts=True,
     )

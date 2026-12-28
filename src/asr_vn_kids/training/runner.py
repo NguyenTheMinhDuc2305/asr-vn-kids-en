@@ -381,6 +381,8 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
 
         for epoch in range(start_epoch, cfg.training.num_epochs + 1):
             model.train()
+            if hasattr(train_loader.sampler, "set_epoch"):
+                train_loader.sampler.set_epoch(epoch)
             scheduler.step_epoch(epoch - 1)
             logger.info("=== Starting Epoch %d / %d ===", epoch, cfg.training.num_epochs)
 
