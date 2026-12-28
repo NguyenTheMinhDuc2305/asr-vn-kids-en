@@ -139,10 +139,12 @@ def install_k2_and_torch() -> None:
         if pair not in by_pair:
             by_pair[pair] = w
 
-    def _pair_rank(pair: tuple[str, str]) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    def _pair_rank(pair: tuple[str, str]) -> tuple[int, int, tuple[int, ...], tuple[int, ...]]:
         t_ver, c_ver = pair
         same_cuda = 1 if (cur_cuda and c_ver == cur_cuda) else 0
-        return (same_cuda, _version_tuple(t_ver), _version_tuple(c_ver))
+        # torchaudio wheels on PyTorch cu130 index currently top out at 2.11.x
+        has_torchaudio = 1 if _version_tuple(t_ver) <= (2, 11, 99) else 0
+        return (same_cuda, has_torchaudio, _version_tuple(t_ver), _version_tuple(c_ver))
 
     candidates = sorted(by_pair.keys(), key=_pair_rank, reverse=True)
     last_err: Optional[Exception] = None
@@ -198,12 +200,14 @@ def main() -> None:
     _run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(args.icefall_dir)])
     _run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(args.repo_dir)])
 
-    # Quick sanity verification
+    # Quick sanity verification (including icefall Zipformer recipe imports)
+    zipformer_recipe = args.icefall_dir / "egs" / "librispeech" / "ASR" / "zipformer"
     _run([
         sys.executable,
         "-c",
         (
-            "import torch, torchaudio, k2, lhotse, icefall, kaldialign, boto3, wandb, sherpa_onnx; "
+            f"import sys; sys.path.insert(0, {str(zipformer_recipe)!r}); "
+            "import torch, torchaudio, k2, lhotse, icefall, pypinyin, kaldialign, boto3, wandb, sherpa_onnx, train; "
             "print('READY:', 'torch=', torch.__version__, 'cuda=', torch.cuda.is_available(), "
             "'k2=', k2.__version__, 'k2_cuda=', k2.with_cuda)"
         ),
