@@ -235,7 +235,7 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
 
     # 4. Build icefall Zipformer model, ScaledAdam optimizer, Eden scheduler
     params = _build_icefall_params(cfg, sp, exp_dir)
-    model = icefall_train.get_model(params)
+    model = icefall_train.get_model(params).to(device)
     num_params = sum(p.numel() for p in model.parameters())
     logger.info("Zipformer model initialized: %.2fM parameters", num_params / 1e6)
 
@@ -254,11 +254,17 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
 
     if latest_state is not None and minio_store is not None:
         local_resume_path = exp_dir / latest_state.checkpoint_filename
-        minio_store.download_checkpoint(latest_state.checkpoint_key, local_resume_path)
+        if not local_resume_path.exists():
+            minio_store.download_checkpoint(latest_state.checkpoint_key, local_resume_path)
         ckpt = torch.load(local_resume_path, map_location="cpu", weights_only=False)
         model.load_state_dict(ckpt["model"], strict=True)
         if "optimizer" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer"])
+            for opt_state in optimizer.state.values():
+                if isinstance(opt_state, dict):
+                    for k, v in opt_state.items():
+                        if isinstance(v, torch.Tensor):
+                            opt_state[k] = v.to(device)
         if "scheduler" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler"])
         if "grad_scaler" in ckpt and ckpt["grad_scaler"] is not None:
@@ -286,7 +292,6 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
             len(unexpected),
         )
 
-    model.to(device)
     train_loader, valid_loader = build_shar_dataloaders(cfg.data, seed=cfg.training.seed)
 
     # Graceful shutdown hook for Colab preemption / KeyboardInterrupt
