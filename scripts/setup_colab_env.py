@@ -66,7 +66,8 @@ def install_k2_and_torch() -> None:
         import torch
 
         if getattr(k2, "with_cuda", False) and torch.cuda.is_available():
-            print(f"k2 {k2.__version__} (CUDA) + PyTorch {torch.__version__} already installed.")
+            k2_ver = getattr(k2, "__version__", getattr(k2, "__dev_version__", "installed"))
+            print(f"k2 {k2_ver} (CUDA) + PyTorch {torch.__version__} already installed.")
             return
     except Exception:
         pass
@@ -209,7 +210,7 @@ def main() -> None:
             f"import sys; sys.path.insert(0, {str(zipformer_recipe)!r}); "
             "import torch, torchaudio, k2, lhotse, icefall, pypinyin, kaldialign, boto3, wandb, sherpa_onnx, train; "
             "print('READY:', 'torch=', torch.__version__, 'cuda=', torch.cuda.is_available(), "
-            "'k2=', k2.__version__, 'k2_cuda=', k2.with_cuda)"
+            "'k2=', getattr(k2, '__version__', getattr(k2, '__dev_version__', 'installed')), 'k2_cuda=', k2.with_cuda)"
         ),
     ])
 
