@@ -117,18 +117,22 @@ def build_shar_dataloaders(data_cfg: DataConfig, seed: int = 42):
         shuffle=False,
     )
 
-    train_loader = DataLoader(
-        train_dataset,
-        sampler=train_sampler,
-        batch_size=None,
-        num_workers=data_cfg.num_workers,
-        persistent_workers=data_cfg.num_workers > 0,
-    )
+    train_loader_kwargs = {
+        "sampler": train_sampler,
+        "batch_size": None,
+        "num_workers": data_cfg.num_workers,
+        "persistent_workers": False,
+    }
+    if data_cfg.num_workers > 0:
+        # Never use fork() in a multi-threaded CUDA + W&B + boto3 process
+        train_loader_kwargs["multiprocessing_context"] = "spawn"
+
+    train_loader = DataLoader(train_dataset, **train_loader_kwargs)
     valid_loader = DataLoader(
         valid_dataset,
         sampler=valid_sampler,
         batch_size=None,
-        num_workers=max(1, data_cfg.num_workers // 2),
+        num_workers=0,
         persistent_workers=False,
     )
     return train_loader, valid_loader

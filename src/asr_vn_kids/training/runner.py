@@ -463,6 +463,13 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
                     last_save_time = time.monotonic()
 
             # End-of-epoch validation and checkpoint sync
+            logger.info(
+                "Finished epoch %d training batches (step=%d); running end-of-epoch validation...",
+                epoch,
+                global_step,
+            )
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             valid_metrics = _evaluate_valid()
             val_loss = valid_metrics["valid/loss"]
             is_best = val_loss < best_valid_loss
