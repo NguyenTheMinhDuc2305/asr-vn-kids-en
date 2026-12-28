@@ -4,6 +4,7 @@ import ctypes
 import gc
 import inspect
 import logging
+import os
 import re
 import signal
 import sys
@@ -18,6 +19,8 @@ from asr_vn_kids.storage.minio_store import LatestState, MinioCheckpointStore
 from asr_vn_kids.training.wandb_logger import WandbTracker
 
 logger = logging.getLogger(__name__)
+
+EXIT_CODE_RAM_RECYCLE = 42
 
 
 def _ensure_icefall_on_path(icefall_dir: Path) -> Path:
@@ -197,11 +200,34 @@ def _prune_local_checkpoints(exp_dir: Path, keep_last_k: int, protected: set[Pat
         old_ckpt.unlink(missing_ok=True)
 
 
-def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
-    """Main offline Zipformer finetuning orchestration loop with MinIO auto-resume and W&B logging."""
+def run_finetune(
+    cfg: PipelineConfig,
+    skip_download: bool = False,
+    max_ram_gb: float = 8.5,
+) -> int:
+    """Main offline Zipformer finetuning orchestration loop with MinIO auto-resume and W&B logging.
+
+    Returns 0 on normal completion, or EXIT_CODE_RAM_RECYCLE (42) if process RAM exceeds `max_ram_gb`
+    after cleanly saving a checkpoint so the supervisor can respawn a fresh low-RAM worker.
+    """
+    # Prevent Intel oneDNN / MKLDNN from caching unbounded CPU conv1d descriptors
+    # for every variable-length PerturbSpeed / Fbank audio utterance!
+    os.environ.setdefault("LRU_CACHE_CAPACITY", "1")
+    os.environ.setdefault("DNNL_PRIMITIVE_CACHE_CAPACITY", "1")
+
     import k2
+    import lhotse
     import sentencepiece as spm
     import torch
+
+    if hasattr(torch.backends, "mkldnn"):
+        torch.backends.mkldnn.enabled = False
+    torch.set_num_threads(1)
+    lhotse.set_caching_enabled(False)
+    try:
+        lhotse.set_current_audio_backend("LibsndfileBackend")
+    except Exception:
+        pass
 
     icefall_dir = Path(cfg.icefall_dir)
     _ensure_icefall_on_path(icefall_dir)
@@ -420,6 +446,7 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
 
     last_save_time = time.monotonic()
     save_interval_sec = cfg.training.save_every_n_minutes * 60
+    exit_code = 0
 
     try:
         if global_step == 0:
@@ -439,7 +466,7 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
             for batch in train_loader:
                 if stop_requested["flag"]:
                     _save_and_sync(epoch=epoch)
-                    return
+                    return 0
 
                 if batch_idx_train % 10 == 0 and hasattr(icefall_train, "set_batch_count"):
                     icefall_train.set_batch_count(model, 100000.0 + float(batch_idx_train))
@@ -530,6 +557,22 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
                     _save_and_sync(epoch=epoch, is_best=is_best)
                     last_save_time = time.monotonic()
 
+                # RAM watchdog: cleanly checkpoint & recycle worker before Linux OOM killer (-9)
+                if max_ram_gb > 0 and global_step % 25 == 0:
+                    cur_rss = _get_process_rss_gb()
+                    if cur_rss >= max_ram_gb:
+                        logger.warning(
+                            "Process RSS %.2fGB >= %.2fGB limit at epoch=%d step=%d; "
+                            "saving checkpoint and recycling worker process cleanly...",
+                            cur_rss,
+                            max_ram_gb,
+                            epoch,
+                            global_step,
+                        )
+                        _save_and_sync(epoch=epoch, is_best=False)
+                        exit_code = EXIT_CODE_RAM_RECYCLE
+                        return exit_code
+
             # End-of-epoch validation and checkpoint sync
             logger.info(
                 "Finished epoch %d training batches (step=%d); running end-of-epoch validation...",
@@ -553,3 +596,4 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
         _save_and_sync(epoch=epoch if "epoch" in locals() else start_epoch)
     finally:
         tracker.finish()
+    return exit_code
