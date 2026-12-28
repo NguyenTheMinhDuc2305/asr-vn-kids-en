@@ -18,8 +18,8 @@ base_model:
 
 # Lhotse Shar dataset hosted on Hugging Face Hub
 data:
-  hf_dataset_repo: "YOUR_ORG/vn-kids-en-shar"
-  hf_revision: "main"
+  hf_dataset_repo: "NguyenTheMinhDuc/vn-kids-en-asr-shar-labeled"
+  hf_revision: "v1-50h-labeled"
   local_dir: "/content/data/shar"
   train_subdir: "train"
   valid_subdir: "valid"
@@ -57,23 +57,23 @@ model:
   joiner_dim: 512
   context_size: 2
 
-# Finetuning hyperparameters
+# Finetuning hyperparameters (tuned for ~20.2h = ~60.6h speed-perturbed Lhotse Shar on Colab T4)
 training:
-  num_epochs: 15
+  num_epochs: 12
   base_lr: 0.0025
-  lr_epochs: 3.5
-  lr_batches: 5000
-  warm_step: 200
+  lr_epochs: 6.0
+  lr_batches: 2500
+  warm_step: 300
   use_fp16: true
   simple_loss_scale: 0.5
   prune_range: 5
   lm_scale: 0.25
   am_scale: 0.0
   log_interval: 25
-  valid_interval: 500
+  valid_interval: 300
   # Periodic checkpointing for safe Colab session resume
-  save_every_n_steps: 500
-  save_every_n_minutes: 20
+  save_every_n_steps: 300
+  save_every_n_minutes: 15
   keep_last_k_local: 2
   keep_last_k_remote: 5
   seed: 42

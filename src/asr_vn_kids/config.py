@@ -84,7 +84,14 @@ class MinioConfig(BaseModel):
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.endpoint and self.access_key and self.secret_key and self.bucket)
+        vals = (self.endpoint, self.access_key, self.secret_key, self.bucket)
+        if not all(vals):
+            return False
+        for v in vals:
+            s = v.strip()
+            if "YOUR_" in s or "your-domain.com" in s:
+                return False
+        return True
 
 
 class WandbConfig(BaseModel):
@@ -148,13 +155,16 @@ def load_config(config_path: str | Path) -> PipelineConfig:
         cfg.base_model.hf_repo_id = os.environ["BASE_MODEL_HF_REPO"]
 
     if os.getenv("MINIO_ENDPOINT"):
-        cfg.minio.endpoint = os.environ["MINIO_ENDPOINT"]
+        cfg.minio.endpoint = os.environ["MINIO_ENDPOINT"].strip()
+    if cfg.minio.endpoint and not cfg.minio.endpoint.startswith(("http://", "https://")):
+        secure = _env_bool("MINIO_SECURE", True)
+        cfg.minio.endpoint = f"{'https' if secure else 'http'}://{cfg.minio.endpoint}"
     if os.getenv("MINIO_ACCESS_KEY"):
-        cfg.minio.access_key = os.environ["MINIO_ACCESS_KEY"]
+        cfg.minio.access_key = os.environ["MINIO_ACCESS_KEY"].strip()
     if os.getenv("MINIO_SECRET_KEY"):
-        cfg.minio.secret_key = os.environ["MINIO_SECRET_KEY"]
-    if os.getenv("MINIO_BUCKET"):
-        cfg.minio.bucket = os.environ["MINIO_BUCKET"]
+        cfg.minio.secret_key = os.environ["MINIO_SECRET_KEY"].strip()
+    if os.getenv("MINIO_BUCKET") or os.getenv("BUCKET_NAME"):
+        cfg.minio.bucket = (os.getenv("MINIO_BUCKET") or os.environ["BUCKET_NAME"]).strip()
     if os.getenv("MINIO_PREFIX"):
         cfg.minio.prefix = os.environ["MINIO_PREFIX"]
     cfg.minio.verify_ssl = _env_bool("MINIO_VERIFY_SSL", cfg.minio.verify_ssl)

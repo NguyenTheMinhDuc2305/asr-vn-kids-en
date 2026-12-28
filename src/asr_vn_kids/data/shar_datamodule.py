@@ -19,8 +19,6 @@ def build_shar_dataloaders(data_cfg: DataConfig, seed: int = 42):
     """
     from lhotse import CutSet, Fbank, FbankConfig
     from lhotse.dataset import (
-        CutConcatenate,
-        CutMix,
         DynamicBucketingSampler,
         K2SpeechRecognitionDataset,
         OnTheFlyFeatures,
@@ -94,7 +92,6 @@ def build_shar_dataloaders(data_cfg: DataConfig, seed: int = 42):
 
     train_dataset = K2SpeechRecognitionDataset(
         input_strategy=input_strategy,
-        cut_transforms=[CutConcatenate()],
         input_transforms=input_transforms,
         return_cuts=True,
     )

@@ -22,7 +22,7 @@ def download_shar_dataset(data_cfg: DataConfig, token: Optional[str] = None) -> 
     """Download a Lhotse Shar dataset repository from Hugging Face Hub to local disk."""
     from huggingface_hub import snapshot_download
 
-    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     local_dir = Path(data_cfg.local_dir)
     local_dir.mkdir(parents=True, exist_ok=True)
     hf_token = token or os.getenv("HF_TOKEN")
@@ -38,6 +38,7 @@ def download_shar_dataset(data_cfg: DataConfig, token: Optional[str] = None) -> 
         repo_type="dataset",
         revision=data_cfg.hf_revision,
         local_dir=str(local_dir),
+        allow_patterns=["train/*", "valid/*", "test/*", "*.json", "README.md"],
         token=hf_token,
     )
     return local_dir
@@ -51,7 +52,7 @@ def download_base_model(
     """Download pretrained icefall Zipformer English checkpoint + BPE/tokens from HF Hub."""
     from huggingface_hub import HfApi, hf_hub_download
 
-    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     cache_dir.mkdir(parents=True, exist_ok=True)
     hf_token = token or os.getenv("HF_TOKEN")
     api = HfApi(token=hf_token)

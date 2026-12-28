@@ -58,6 +58,7 @@ def evaluate_onnx_bundle(
 
     refs: list[str] = []
     hyps: list[str] = []
+    examples: list[tuple[str, str, str]] = []
     total_audio_sec = 0.0
     total_infer_sec = 0.0
 
@@ -78,18 +79,22 @@ def evaluate_onnx_bundle(
         total_infer_sec += time.perf_counter() - t0
         total_audio_sec += len(samples) / cfg.data.sampling_rate
 
-        refs.append(_norm_eval(cut.supervisions[0].text))
-        hyps.append(_norm_eval(stream.result.text))
+        ref_norm = _norm_eval(cut.supervisions[0].text)
+        hyp_norm = _norm_eval(stream.result.text)
+        refs.append(ref_norm)
+        hyps.append(hyp_norm)
+        if len(examples) < 5:
+            examples.append((cut.id, ref_norm.upper(), hyp_norm.upper()))
 
     wer = float(jiwer.wer(refs, hyps)) if refs else 1.0
     cer = float(jiwer.cer(refs, hyps)) if refs else 1.0
     rtf = total_infer_sec / max(total_audio_sec, 1e-6)
     result = {
-        f"eval_{precision}/wer": wer,
-        f"eval_{precision}/cer": cer,
-        f"eval_{precision}/rtf_cpu": rtf,
+        f"eval_{precision}/wer": round(wer, 4),
+        f"eval_{precision}/cer": round(cer, 4),
+        f"eval_{precision}/rtf_cpu": round(rtf, 4),
         f"eval_{precision}/samples": float(len(refs)),
-        f"eval_{precision}/audio_seconds": total_audio_sec,
+        f"eval_{precision}/audio_seconds": round(total_audio_sec, 2),
     }
     logger.info(
         "[%s CPU] samples=%d WER=%.2f%% CER=%.2f%% RTF=%.4f (%.1fx realtime)",
@@ -100,4 +105,6 @@ def evaluate_onnx_bundle(
         rtf,
         1.0 / max(rtf, 1e-6),
     )
+    for cid, r_txt, h_txt in examples:
+        logger.info("  [%s sample %s]\n    REF: %s\n    HYP: %s", precision.upper(), cid, r_txt, h_txt)
     return result

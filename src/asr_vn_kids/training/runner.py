@@ -162,12 +162,29 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
     import k2
     import sentencepiece as spm
     import torch
-    from torch.cuda.amp import GradScaler, autocast
 
     icefall_dir = Path(cfg.icefall_dir)
     _ensure_icefall_on_path(icefall_dir)
     import train as icefall_train
-    from icefall.optim import Eden, ScaledAdam
+
+    try:
+        from optim import Eden, ScaledAdam
+    except ImportError:
+        from icefall.optim import Eden, ScaledAdam
+
+    get_param_groups = getattr(icefall_train, "get_parameter_groups_with_lrs", None)
+    if get_param_groups is None:
+        from icefall.utils import get_parameter_groups_with_lrs as get_param_groups
+
+    def _amp_autocast(enabled: bool):
+        if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+            return torch.amp.autocast("cuda", enabled=enabled)
+        return torch.cuda.amp.autocast(enabled=enabled)
+
+    def _make_grad_scaler(enabled: bool):
+        if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+            return torch.amp.GradScaler("cuda", enabled=enabled)
+        return torch.cuda.amp.GradScaler(enabled=enabled)
 
     work_dir = Path(cfg.work_dir)
     exp_dir = work_dir / "exp" / cfg.experiment_name
@@ -215,12 +232,12 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
     logger.info("Zipformer model initialized: %.2fM parameters", num_params / 1e6)
 
     optimizer = ScaledAdam(
-        icefall_train.get_parameter_groups_with_lrs(model, lr=params.base_lr, include_names=True),
+        get_param_groups(model, lr=params.base_lr, include_names=True),
         lr=params.base_lr,
         clipping_scale=2.0,
     )
     scheduler = Eden(optimizer, params.lr_batches, params.lr_epochs)
-    scaler = GradScaler(enabled=(cfg.training.use_fp16 and device.type == "cuda"))
+    scaler = _make_grad_scaler(enabled=(cfg.training.use_fp16 and device.type == "cuda"))
 
     start_epoch = 1
     global_step = 0
@@ -322,7 +339,7 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
                 texts = [_normalize_text(t, casing) for t in supervisions["text"]]
                 y_ids = sp.encode(texts, out_type=int)
                 y = k2.RaggedTensor(y_ids).to(device)
-                with autocast(enabled=(cfg.training.use_fp16 and device.type == "cuda")):
+                with _amp_autocast(enabled=(cfg.training.use_fp16 and device.type == "cuda")):
                     s_loss, p_loss, c_loss = _call_model_forward(
                         model, feature, feature_lens, y, params, is_training=False
                     )
@@ -339,10 +356,21 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
             "valid/pruned_loss": total_pruned / max(1, total_frames),
         }
 
+    if hasattr(icefall_train, "set_batch_count"):
+        # Keep Zipformer2 ScheduledFloat modules in converged regime during finetuning
+        icefall_train.set_batch_count(model, 100000.0 + float(batch_idx_train))
+
     last_save_time = time.monotonic()
     save_interval_sec = cfg.training.save_every_n_minutes * 60
 
     try:
+        if global_step == 0:
+            init_valid = _evaluate_valid()
+            best_valid_loss = init_valid["valid/loss"]
+            logger.info("Baseline pretrained validation @ step=0: valid/loss=%.4f", best_valid_loss)
+            tracker.log(init_valid, step=0)
+            tracker.log_summary({"baseline_valid_loss": best_valid_loss, "best_valid_loss": best_valid_loss})
+
         for epoch in range(start_epoch, cfg.training.num_epochs + 1):
             model.train()
             scheduler.step_epoch(epoch - 1)
@@ -352,6 +380,9 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
                 if stop_requested["flag"]:
                     _save_and_sync(epoch=epoch)
                     return
+
+                if batch_idx_train % 10 == 0 and hasattr(icefall_train, "set_batch_count"):
+                    icefall_train.set_batch_count(model, 100000.0 + float(batch_idx_train))
 
                 feature = batch["inputs"].to(device)
                 supervisions = batch["supervisions"]
@@ -363,7 +394,7 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
                 y = k2.RaggedTensor(y_ids).to(device)
 
                 optimizer.zero_grad()
-                with autocast(enabled=(cfg.training.use_fp16 and device.type == "cuda")):
+                with _amp_autocast(enabled=(cfg.training.use_fp16 and device.type == "cuda")):
                     s_loss, p_loss, c_loss = _call_model_forward(
                         model, feature, feature_lens, y, params, is_training=True
                     )
@@ -375,6 +406,7 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
 
                 batch_idx_train += 1
                 global_step += 1
+                params.batch_idx_train = batch_idx_train
                 scheduler.step_batch(batch_idx_train)
 
                 frames = max(1, int(feature_lens.sum().item()))
