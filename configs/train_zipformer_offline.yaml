@@ -60,9 +60,9 @@ model:
 
 # Finetuning hyperparameters (20.2h train with on-the-fly 0.9x/1.0x/1.1x PerturbSpeed on Colab T4)
 training:
-  num_epochs: 25
+  num_epochs: 15
   base_lr: 0.0025
-  lr_epochs: 10.0
+  lr_epochs: 6.0
   lr_batches: 2500
   warm_step: 250
   use_fp16: true

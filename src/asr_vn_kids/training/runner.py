@@ -332,6 +332,10 @@ def run_finetune(
             start_epoch += 1
         global_step = int(ckpt.get("global_step", latest_state.global_step))
         batch_idx_train = int(ckpt.get("batch_idx_train", latest_state.batch_idx_train))
+        # Ensure epoch advances properly even when mid-epoch RAM recycles occur
+        approx_steps_per_epoch = 520
+        inferred_epoch = 1 + (global_step // approx_steps_per_epoch)
+        start_epoch = max(start_epoch, inferred_epoch)
         if latest_state.best_valid_loss is not None:
             best_valid_loss = float(latest_state.best_valid_loss)
         del ckpt
@@ -446,9 +450,21 @@ def run_finetune(
 
     last_save_time = time.monotonic()
     save_interval_sec = cfg.training.save_every_n_minutes * 60
+    approx_steps_per_epoch = 520
+    max_total_steps = cfg.training.num_epochs * approx_steps_per_epoch
     exit_code = 0
 
     try:
+        if global_step >= max_total_steps or start_epoch > cfg.training.num_epochs:
+            logger.info(
+                "Target training budget already reached (step=%d/%d, epoch=%d/%d); exiting cleanly.",
+                global_step,
+                max_total_steps,
+                start_epoch,
+                cfg.training.num_epochs,
+            )
+            return 0
+
         if global_step == 0:
             init_valid = _evaluate_valid()
             best_valid_loss = init_valid["valid/loss"]
@@ -461,7 +477,7 @@ def run_finetune(
             if hasattr(train_loader.sampler, "set_epoch"):
                 train_loader.sampler.set_epoch(epoch)
             scheduler.step_epoch(epoch - 1)
-            logger.info("=== Starting Epoch %d / %d ===", epoch, cfg.training.num_epochs)
+            logger.info("=== Starting Epoch %d / %d (step %d / %d) ===", epoch, cfg.training.num_epochs, global_step, max_total_steps)
 
             for batch in train_loader:
                 if stop_requested["flag"]:
@@ -557,19 +573,38 @@ def run_finetune(
                     _save_and_sync(epoch=epoch, is_best=is_best)
                     last_save_time = time.monotonic()
 
+                # Stop cleanly once total step budget is reached (even across mid-epoch RAM recycles)
+                if global_step >= max_total_steps:
+                    valid_metrics = _evaluate_valid()
+                    val_loss = valid_metrics["valid/loss"]
+                    is_best = val_loss < best_valid_loss
+                    if is_best:
+                        best_valid_loss = val_loss
+                        tracker.log_summary({"best_valid_loss": best_valid_loss})
+                    tracker.log({**valid_metrics, "train/epoch": epoch}, step=global_step)
+                    logger.info(
+                        "Reached target max_total_steps=%d: final valid/loss=%.4f (best=%.4f)",
+                        max_total_steps,
+                        val_loss,
+                        best_valid_loss,
+                    )
+                    _save_and_sync(epoch=cfg.training.num_epochs, is_best=is_best, tag=f"epoch-{cfg.training.num_epochs}.pt")
+                    return 0
+
                 # RAM watchdog: cleanly checkpoint & recycle worker before Linux OOM killer (-9)
                 if max_ram_gb > 0 and global_step % 25 == 0:
                     cur_rss = _get_process_rss_gb()
                     if cur_rss >= max_ram_gb:
+                        effective_epoch = max(epoch, 1 + (global_step // approx_steps_per_epoch))
                         logger.warning(
                             "Process RSS %.2fGB >= %.2fGB limit at epoch=%d step=%d; "
                             "saving checkpoint and recycling worker process cleanly...",
                             cur_rss,
                             max_ram_gb,
-                            epoch,
+                            effective_epoch,
                             global_step,
                         )
-                        _save_and_sync(epoch=epoch, is_best=False)
+                        _save_and_sync(epoch=effective_epoch, is_best=False)
                         exit_code = EXIT_CODE_RAM_RECYCLE
                         return exit_code
 
