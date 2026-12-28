@@ -55,9 +55,15 @@ def _normalize_text(text: str, casing: str) -> str:
 
 
 def _build_icefall_params(cfg: PipelineConfig, sp, exp_dir: Path):
+    import argparse
     import train as icefall_train  # from icefall/egs/librispeech/ASR/zipformer/train.py
 
     params = icefall_train.get_params()
+    if hasattr(icefall_train, "add_model_arguments"):
+        model_parser = argparse.ArgumentParser()
+        icefall_train.add_model_arguments(model_parser)
+        params.update(vars(model_parser.parse_args([])))
+
     m = cfg.model
     t = cfg.training
 
@@ -69,6 +75,8 @@ def _build_icefall_params(cfg: PipelineConfig, sp, exp_dir: Path):
 
     # Architecture (must match base pretrained checkpoint)
     params.causal = m.causal
+    params.chunk_size = getattr(params, "chunk_size", "16,32,64,-1")
+    params.left_context_frames = getattr(params, "left_context_frames", "64,128,256,-1")
     params.use_transducer = m.use_transducer
     params.use_ctc = m.use_ctc
     params.use_attention_decoder = False
