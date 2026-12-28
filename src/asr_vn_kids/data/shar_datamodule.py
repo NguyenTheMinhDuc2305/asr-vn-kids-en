@@ -96,19 +96,19 @@ def build_shar_dataloaders(data_cfg: DataConfig, seed: int = 42):
         input_strategy=input_strategy,
         cut_transforms=cut_transforms,
         input_transforms=input_transforms,
-        return_cuts=True,
+        return_cuts=False,
     )
     valid_dataset = K2SpeechRecognitionDataset(
         input_strategy=input_strategy,
-        return_cuts=True,
+        return_cuts=False,
     )
 
     train_sampler = DynamicBucketingSampler(
         train_cuts,
         max_duration=data_cfg.max_duration_batch,
         shuffle=True,
-        num_buckets=20,
-        buffer_size=2000,
+        num_buckets=10,
+        buffer_size=400,
         seed=seed,
     )
     valid_sampler = DynamicBucketingSampler(

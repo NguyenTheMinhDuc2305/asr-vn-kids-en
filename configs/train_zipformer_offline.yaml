@@ -27,9 +27,9 @@ data:
   sampling_rate: 16000
   min_duration: 0.5
   max_duration_cut: 20.0
-  # Batching & augmentation (tuned for Colab T4 16GB VRAM)
-  max_duration_batch: 180.0
-  valid_max_duration_batch: 180.0
+  # Batching & augmentation (tuned for Colab T4 16GB VRAM / 12.7GB System RAM)
+  max_duration_batch: 140.0
+  valid_max_duration_batch: 140.0
   # Keep num_workers=0 on Colab Python 3.13 + CUDA + W&B to prevent fork() deadlocks at epoch end
   num_workers: 0
   enable_spec_aug: true

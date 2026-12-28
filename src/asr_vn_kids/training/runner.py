@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import gc
 import inspect
 import logging
 import re
@@ -152,6 +154,36 @@ def _compute_total_loss(simple_loss, pruned_loss, ctc_loss, params, batch_idx_tr
     return loss
 
 
+def _get_process_rss_gb() -> float:
+    """Read current Linux process RSS (GB) from /proc/self/status without external deps."""
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("VmRSS:"):
+                kb = int(line.split()[1])
+                return kb / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _trim_memory(clear_cuda: bool = False) -> None:
+    """Reclaim Python objects and ask glibc to return freed heap arenas to Linux OS."""
+    gc.collect()
+    if sys.platform == "linux":
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+    if clear_cuda:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
 def _prune_local_checkpoints(exp_dir: Path, keep_last_k: int, protected: set[Path]) -> None:
     if keep_last_k <= 0:
         return
@@ -270,29 +302,40 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
         if "grad_scaler" in ckpt and ckpt["grad_scaler"] is not None:
             scaler.load_state_dict(ckpt["grad_scaler"])
         start_epoch = int(ckpt.get("epoch", latest_state.epoch))
+        if latest_state.checkpoint_filename.startswith("epoch-"):
+            start_epoch += 1
         global_step = int(ckpt.get("global_step", latest_state.global_step))
         batch_idx_train = int(ckpt.get("batch_idx_train", latest_state.batch_idx_train))
         if latest_state.best_valid_loss is not None:
             best_valid_loss = float(latest_state.best_valid_loss)
+        del ckpt
+        _trim_memory(clear_cuda=True)
         logger.info(
-            "Resumed full training state from %s (epoch=%d, step=%d, best_valid_loss=%.4f)",
+            "Resumed full training state from %s (start_epoch=%d, step=%d, best_valid_loss=%.4f, ram=%.2fGB)",
             local_resume_path.name,
             start_epoch,
             global_step,
             best_valid_loss,
+            _get_process_rss_gb(),
         )
     else:
         logger.info("Loading pretrained English Zipformer weights from %s", base_artifacts.checkpoint_path)
         base_ckpt = torch.load(base_artifacts.checkpoint_path, map_location="cpu", weights_only=False)
         state_dict = base_ckpt["model"] if "model" in base_ckpt else base_ckpt
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        del base_ckpt, state_dict
+        _trim_memory(clear_cuda=True)
         logger.info(
-            "Pretrained weights loaded (missing=%d, unexpected=%d)",
+            "Pretrained weights loaded (missing=%d, unexpected=%d, ram=%.2fGB)",
             len(missing),
             len(unexpected),
+            _get_process_rss_gb(),
         )
 
-    train_loader, valid_loader = build_shar_dataloaders(cfg.data, seed=cfg.training.seed)
+    train_loader, valid_loader = build_shar_dataloaders(
+        cfg.data,
+        seed=cfg.training.seed + global_step,
+    )
 
     # Graceful shutdown hook for Colab preemption / KeyboardInterrupt
     stop_requested = {"flag": False}
@@ -306,20 +349,20 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
     def _save_and_sync(epoch: int, is_best: bool = False, tag: Optional[str] = None) -> Path:
         filename = tag or f"checkpoint-step-{global_step:07d}.pt"
         ckpt_path = exp_dir / filename
-        torch.save(
-            {
-                "model": model.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "scheduler": scheduler.state_dict(),
-                "grad_scaler": scaler.state_dict(),
-                "epoch": epoch,
-                "global_step": global_step,
-                "batch_idx_train": batch_idx_train,
-                "best_valid_loss": best_valid_loss if best_valid_loss < float("inf") else None,
-            },
-            ckpt_path,
-        )
-        logger.info("Saved local checkpoint %s", ckpt_path)
+        payload = {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "grad_scaler": scaler.state_dict(),
+            "epoch": epoch,
+            "global_step": global_step,
+            "batch_idx_train": batch_idx_train,
+            "best_valid_loss": best_valid_loss if best_valid_loss < float("inf") else None,
+        }
+        torch.save(payload, ckpt_path)
+        del payload
+        _trim_memory(clear_cuda=False)
+        logger.info("Saved local checkpoint %s (ram=%.2fGB)", ckpt_path, _get_process_rss_gb())
         if minio_store is not None:
             minio_store.upload_checkpoint(
                 ckpt_path,
@@ -336,6 +379,7 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
             keep_last_k=cfg.training.keep_last_k_local,
             protected={ckpt_path},
         )
+        _trim_memory(clear_cuda=True)
         return ckpt_path
 
     def _evaluate_valid() -> dict[str, float]:
@@ -363,6 +407,7 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
                 total_pruned += float(p_loss.item())
                 total_frames += max(1, frames)
         model.train()
+        _trim_memory(clear_cuda=True)
         return {
             "valid/loss": total_loss / max(1, total_frames),
             "valid/simple_loss": total_simple / max(1, total_frames),
@@ -425,23 +470,41 @@ def run_finetune(cfg: PipelineConfig, skip_download: bool = False) -> None:
                 scheduler.step_batch(batch_idx_train)
 
                 frames = max(1, int(feature_lens.sum().item()))
+                loss_val = float(loss.item()) / frames
+                simple_val = float(s_loss.item()) / frames
+                pruned_val = float(p_loss.item()) / frames
+                del batch, feature, supervisions, feature_lens, y, s_loss, p_loss, c_loss, loss
+
+                if global_step % 50 == 0:
+                    _trim_memory(clear_cuda=False)
+
                 if global_step % cfg.training.log_interval == 0:
                     cur_lr = float(max(scheduler.get_last_lr()))
+                    rss_gb = _get_process_rss_gb()
+                    vram_gb = (
+                        torch.cuda.memory_allocated(device) / (1024.0**3)
+                        if device.type == "cuda"
+                        else 0.0
+                    )
                     metrics = {
-                        "train/loss": float(loss.item()) / frames,
-                        "train/simple_loss": float(s_loss.item()) / frames,
-                        "train/pruned_loss": float(p_loss.item()) / frames,
+                        "train/loss": loss_val,
+                        "train/simple_loss": simple_val,
+                        "train/pruned_loss": pruned_val,
                         "train/lr": cur_lr,
                         "train/epoch": epoch,
+                        "sys/ram_gb": round(rss_gb, 3),
+                        "sys/vram_gb": round(vram_gb, 3),
                     }
                     logger.info(
-                        "epoch=%d step=%d loss=%.4f simple=%.4f pruned=%.4f lr=%.6f",
+                        "epoch=%d step=%d loss=%.4f simple=%.4f pruned=%.4f lr=%.6f ram=%.2fGB vram=%.2fGB",
                         epoch,
                         global_step,
                         metrics["train/loss"],
                         metrics["train/simple_loss"],
                         metrics["train/pruned_loss"],
                         cur_lr,
+                        rss_gb,
+                        vram_gb,
                     )
                     tracker.log(metrics, step=global_step)
 
