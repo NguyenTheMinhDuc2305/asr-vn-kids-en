@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import logging
 import os
@@ -105,6 +106,10 @@ def package_segments_to_shar_shards(
                         },
                     }
                     cuts_f.write(json.dumps(cut_obj, ensure_ascii=False) + "\n")
+                    rec_bytes = (json.dumps(cut_obj["recording"], ensure_ascii=False) + "\n").encode("utf-8")
+                    meta_info = tarfile.TarInfo(name=f"{seg['segment_id']}.json")
+                    meta_info.size = len(rec_bytes)
+                    tar_f.addfile(meta_info, io.BytesIO(rec_bytes))
                     packaged_ids.append(seg["segment_id"])
                     total_sec_split += dur
                     total_segs_split += 1

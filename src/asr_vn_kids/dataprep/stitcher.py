@@ -165,7 +165,7 @@ class _TarAudioCache:
             members: dict[str, bytes] = {}
             with tarfile.open(tar_path, "r") as tf:
                 for member in tf.getmembers():
-                    if member.isfile():
+                    if member.isfile() and member.name.endswith(".flac"):
                         fobj = tf.extractfile(member)
                         if fobj is not None:
                             key = Path(member.name).stem

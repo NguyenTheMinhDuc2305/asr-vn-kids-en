@@ -126,6 +126,6 @@ def test_registry_and_incremental_shar_packaging(tmp_path: Path):
     assert cut["id"] == "doc2_000"
     assert cut["recording"]["sources"][0]["type"] == "shar"
     with tarfile.open(tar_file, "r") as tf:
-        assert tf.getnames() == ["doc2_000.flac"]
+        assert tf.getnames() == ["doc2_000.flac", "doc2_000.json"]
 
     reg.close()

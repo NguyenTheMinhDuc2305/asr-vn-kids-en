@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import gzip
+import io
+import json
 import logging
 import os
+import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -105,6 +109,81 @@ def download_base_model(
     )
 
 
+def _tar_has_lhotse_json_pairs(tar_path: Path) -> bool:
+    """Return True if a Lhotse Shar recording tar already stores (audio, .json) pairs."""
+    if not tar_path.exists() or tar_path.stat().st_size == 0:
+        return True
+    with tarfile.open(tar_path, "r") as tf:
+        first = tf.next()
+        if first is None:
+            return True
+        second = tf.next()
+        if second is None:
+            return False
+        return second.name.endswith(".json") or second.name.endswith(".nometa")
+
+
+def ensure_lhotse_shar_tar_pairs(cuts_paths: list[str], recording_paths: list[str]) -> int:
+    """Ensure every recording.*.tar contains native Lhotse Shar (audio, .json) member pairs.
+
+    Upgrades legacy 1-entry-per-cut tars (containing only `<id>.flac`) in-place atomically
+    so `lhotse.CutSet.from_shar` can read them natively without re-uploading to Hugging Face.
+    """
+    upgraded = 0
+    for c_str, t_str in zip(cuts_paths, recording_paths):
+        cuts_path = Path(c_str)
+        tar_path = Path(t_str)
+        if _tar_has_lhotse_json_pairs(tar_path):
+            continue
+
+        logger.info("Upgrading %s to native Lhotse Shar (flac + json) pair format...", tar_path.name)
+        rec_by_id: dict[str, dict] = {}
+        with gzip.open(cuts_path, "rt", encoding="utf-8") as cf:
+            for line in cf:
+                line = line.strip()
+                if not line:
+                    continue
+                cut = json.loads(line)
+                rec = cut.get("recording")
+                if rec is not None:
+                    rec_by_id[str(cut["id"])] = rec
+
+        tmp_tar = tar_path.with_suffix(".tar.upgrade.tmp")
+        with tarfile.open(tar_path, "r") as src_tf, tarfile.open(tmp_tar, "w") as dst_tf:
+            for member in src_tf:
+                if not member.isfile() or member.name.endswith(".json"):
+                    continue
+                fobj = src_tf.extractfile(member)
+                if fobj is None:
+                    continue
+                audio_bytes = fobj.read()
+                stem = Path(member.name).stem
+                rec = rec_by_id.get(stem)
+                if rec is None:
+                    raise KeyError(
+                        f"Cannot build Lhotse Recording JSON for '{member.name}' in {tar_path.name}: "
+                        f"cut id '{stem}' not found in {cuts_path.name}"
+                    )
+
+                # 1. Audio entry
+                audio_info = tarfile.TarInfo(name=member.name)
+                audio_info.size = len(audio_bytes)
+                dst_tf.addfile(audio_info, io.BytesIO(audio_bytes))
+
+                # 2. Companion Lhotse Recording JSON entry immediately after audio
+                meta_bytes = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+                meta_info = tarfile.TarInfo(name=f"{stem}.json")
+                meta_info.size = len(meta_bytes)
+                dst_tf.addfile(meta_info, io.BytesIO(meta_bytes))
+
+        tmp_tar.replace(tar_path)
+        upgraded += 1
+
+    if upgraded:
+        logger.info("Upgraded %d recording shard tar(s) to native Lhotse Shar pair format.", upgraded)
+    return upgraded
+
+
 def discover_shar_fields(split_dir: Path, require_features: bool = False) -> dict[str, list[str]]:
     """Discover Lhotse Shar shard files (cuts + recording/features) inside a split directory.
 
@@ -147,5 +226,8 @@ def discover_shar_fields(split_dir: Path, require_features: bool = False) -> dic
             raise ValueError(
                 f"Shard count mismatch in {split_dir}: cuts={len(cuts)}, {name}={len(paths)}"
             )
+
+    if "recording" in fields:
+        ensure_lhotse_shar_tar_pairs(fields["cuts"], fields["recording"])
 
     return fields

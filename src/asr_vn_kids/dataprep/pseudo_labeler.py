@@ -490,7 +490,7 @@ def _read_shard_audio(tar_path: Path) -> dict[str, tuple[np.ndarray, int]]:
     audio_map: dict[str, tuple[np.ndarray, int]] = {}
     with tarfile.open(tar_path, "r") as tf:
         for member in tf.getmembers():
-            if not member.isfile():
+            if not member.isfile() or not member.name.endswith(".flac"):
                 continue
             fobj = tf.extractfile(member)
             if fobj is None:

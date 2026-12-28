@@ -454,9 +454,16 @@ class _ShardWriter:
         if self._cf is None or self.count_in_shard >= self.shard_size:
             self._open_next()
         self._cf.write(json.dumps(cut_obj, ensure_ascii=False) + "\n")
+        # Native Lhotse Shar recording tar expects (audio_file, json_manifest) pairs
         info = tarfile.TarInfo(name=f"{cut_obj['id']}.flac")
         info.size = len(flac_bytes)
         self._tf.addfile(info, io.BytesIO(flac_bytes))
+
+        rec_bytes = (json.dumps(cut_obj["recording"], ensure_ascii=False) + "\n").encode("utf-8")
+        meta_info = tarfile.TarInfo(name=f"{cut_obj['id']}.json")
+        meta_info.size = len(rec_bytes)
+        self._tf.addfile(meta_info, io.BytesIO(rec_bytes))
+
         self.count_in_shard += 1
         self.total_cuts += 1
         self.total_sec += float(cut_obj["duration"])
@@ -581,7 +588,7 @@ def build_labeled_shar_dataset(
             tar_bytes: dict[str, bytes] = {}
             with tarfile.open(tpath, "r") as tf:
                 for member in tf.getmembers():
-                    if not member.isfile():
+                    if not member.isfile() or not member.name.endswith(".flac"):
                         continue
                     stem = Path(member.name).stem
                     if stem in needed_ids:
