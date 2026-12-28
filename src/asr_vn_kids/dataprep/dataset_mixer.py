@@ -736,12 +736,17 @@ def upload_labeled_shar_to_private_hf(
     )
 
     if create_tag:
+        try:
+            api.delete_tag(repo_id=repo_id, repo_type="dataset", tag=create_tag)
+        except Exception:
+            pass
         api.create_tag(
             repo_id=repo_id,
             repo_type="dataset",
             tag=create_tag,
+            revision="main",
             exist_ok=True,
         )
-        logger.info("Tagged HF dataset %s with %s", repo_id, create_tag)
+        logger.info("Tagged HF dataset %s with %s (pointing to latest main)", repo_id, create_tag)
 
     return f"https://huggingface.co/datasets/{repo_id}"
