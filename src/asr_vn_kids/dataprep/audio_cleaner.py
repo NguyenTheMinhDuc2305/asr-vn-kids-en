@@ -25,12 +25,12 @@ class CleaningThresholds:
     min_mean_db: float = -35.0
     min_peak_db: float = -24.0
     max_clip_ratio: float = 0.02
-    vad_threshold: float = 0.45
+    vad_threshold: float = 0.35
     vad_min_silence_sec: float = 0.45
     vad_min_speech_sec: float = 0.35
     segment_min_sec: float = 1.5
     segment_max_sec: float = 15.0
-    segment_pad_sec: float = 0.20
+    segment_pad_sec: float = 0.35
     merge_gap_sec: float = 0.80
     min_speech_ratio: float = 0.35
     min_snr_db: float = 10.0
