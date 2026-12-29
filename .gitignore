@@ -25,6 +25,7 @@ env/
 /exp/
 /checkpoints/
 /onnx_exports/
+/local_eval/
 /downloads/
 /third_party/
 /wandb/

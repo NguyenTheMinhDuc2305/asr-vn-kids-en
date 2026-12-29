@@ -156,6 +156,12 @@ def main() -> None:
     parser.add_argument("--min-words", type=int, default=2)
     parser.add_argument("--min-wps", type=float, default=0.5)
     parser.add_argument("--max-wps", type=float, default=5.5)
+    parser.add_argument(
+        "--seed-labels-prefix",
+        type=str,
+        default=os.getenv("SEED_LABELS_PREFIX", ""),
+        help="Optional comma-separated MinIO prefix(es) from prior batches (e.g. phase_b_v1_50h) to reuse cut_id labels",
+    )
 
     # Step 5-6 Capping, Open Mixing & Gold Overrides
     parser.add_argument("--max-template-count", type=int, default=80)
@@ -233,6 +239,7 @@ def main() -> None:
             model_name=args.teacher2_model or None,
         )
 
+        seed_prefixes = [p.strip() for p in args.seed_labels_prefix.split(",") if p.strip()]
         label_stats: dict[str, Any] = {}
         for split in ("valid", "test", "train"):
             in_split = stitched_dir / split
@@ -248,6 +255,7 @@ def main() -> None:
                 cfg=consensus_cfg,
                 minio_store=minio_store,
                 run_teacher2_on_all=(split in ("valid", "test")),
+                seed_labels_prefixes=seed_prefixes,
             )
         report["step4_consensus_labeling"] = label_stats
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")

@@ -502,6 +502,57 @@ def _read_shard_audio(tar_path: Path) -> dict[str, tuple[np.ndarray, int]]:
     return audio_map
 
 
+def _load_seed_labels_from_minio(
+    minio_store: Optional[MinioCheckpointStore],
+    seed_prefixes: Optional[list[str]],
+    split: str,
+) -> dict[str, dict[str, Any]]:
+    """Load previously computed cut_id -> label records from prior batch MinIO prefix(es).
+
+    Used when scaling from v1 -> v2 so already-labeled v1 cuts are reused in milliseconds
+    with zero redundant GPU inference, even across boundary shards.
+    """
+    if minio_store is None or not seed_prefixes:
+        return {}
+
+    seeded: dict[str, dict[str, Any]] = {}
+    paginator = minio_store.client.get_paginator("list_objects_v2")
+    for raw_prefix in seed_prefixes:
+        pfx = raw_prefix.strip().strip("/")
+        if not pfx or pfx == minio_store.prefix:
+            continue
+        remote_prefix = f"{pfx}/stage4_labels/{split}/"
+        file_count = 0
+        try:
+            for page in paginator.paginate(Bucket=minio_store.config.bucket, Prefix=remote_prefix):
+                for obj in page.get("Contents", []):
+                    key = str(obj["Key"])
+                    if not key.endswith(".jsonl.gz"):
+                        continue
+                    resp = minio_store.client.get_object(Bucket=minio_store.config.bucket, Key=key)
+                    with gzip.open(io.BytesIO(resp["Body"].read()), "rt", encoding="utf-8") as gf:
+                        for line in gf:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            rec = json.loads(line)
+                            cid = rec.get("cut_id")
+                            if cid:
+                                seeded[cid] = rec
+                    file_count += 1
+            if file_count:
+                logger.info(
+                    "[%s] Loaded %d reusable seed labels from MinIO prefix '%s' (%d shard file(s))",
+                    split,
+                    len(seeded),
+                    pfx,
+                    file_count,
+                )
+        except Exception as exc:
+            logger.warning("Could not load seed labels from MinIO prefix '%s': %s", pfx, exc)
+    return seeded
+
+
 def label_split_shards(
     *,
     split: str,
@@ -512,6 +563,7 @@ def label_split_shards(
     cfg: Optional[ConsensusConfig] = None,
     minio_store: Optional[MinioCheckpointStore] = None,
     run_teacher2_on_all: bool = False,
+    seed_labels_prefixes: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Run crash-safe, shard-by-shard 2-Teacher Consensus Pseudo-Labeling for a split.
 
@@ -526,10 +578,13 @@ def label_split_shards(
     if not cuts_files:
         return {"split": split, "shards": 0, "total_cuts": 0, "kept_cuts": 0, "kept_hours": 0.0}
 
+    seed_labels = _load_seed_labels_from_minio(minio_store, seed_labels_prefixes, split)
+
     status_counts: dict[str, int] = {}
     status_seconds: dict[str, float] = {}
     wer_values: list[float] = []
     resumed_shards = 0
+    seeded_cuts_reused = 0
     processed_shards = 0
 
     for cuts_path in cuts_files:
@@ -559,62 +614,86 @@ def label_split_shards(
                 if line:
                     cuts.append(json.loads(line))
 
-        audio_map = _read_shard_audio(tar_path)
-        waveforms: list[np.ndarray] = []
-        valid_cuts: list[dict[str, Any]] = []
+        # Separate cuts that already have cached labels from prior batch (seed_labels)
+        reused_map: dict[str, dict[str, Any]] = {}
+        new_cuts: list[dict[str, Any]] = []
         for cut in cuts:
-            item = audio_map.get(cut["id"])
-            if item is None:
-                logger.warning("Missing audio for cut %s in %s", cut["id"], tar_path.name)
-                continue
-            waveforms.append(item[0])
-            valid_cuts.append(cut)
+            cid = cut["id"]
+            if cid in seed_labels:
+                reused_map[cid] = seed_labels[cid]
+            else:
+                new_cuts.append(cut)
 
-        # Pass 1: Teacher 1 (Whisper large-v3-turbo with auto Language ID)
-        t1_preds = teacher1.transcribe_batch(waveforms, sampling_rate=16000)
+        new_records: dict[str, dict[str, Any]] = {}
+        if new_cuts:
+            audio_map = _read_shard_audio(tar_path)
+            waveforms: list[np.ndarray] = []
+            valid_cuts: list[dict[str, Any]] = []
+            for cut in new_cuts:
+                item = audio_map.get(cut["id"])
+                if item is None:
+                    logger.warning("Missing audio for cut %s in %s", cut["id"], tar_path.name)
+                    continue
+                waveforms.append(item[0])
+                valid_cuts.append(cut)
 
-        # Pass 2: Teacher 2 (Parakeet-TDT-0.6B-v2) in GPU batches
-        # For train split, skip Teacher 2 on obvious non-English / empty cuts to save ~15-20% GPU time.
-        t2_indices: list[int] = []
-        for idx, pred in enumerate(t1_preds):
-            if run_teacher2_on_all:
-                t2_indices.append(idx)
-                continue
-            if pred.raw_text.strip() and (pred.detected_lang in (None, "en")):
-                if pred.lang_prob is None or pred.lang_prob >= cfg.min_en_prob:
-                    t2_indices.append(idx)
+            if valid_cuts:
+                # Pass 1: Teacher 1 (Whisper large-v3-turbo with auto Language ID)
+                t1_preds = teacher1.transcribe_batch(waveforms, sampling_rate=16000)
 
-        t2_map: dict[int, TeacherPrediction] = {}
-        bs = max(1, cfg.teacher2_batch_size)
-        for off in range(0, len(t2_indices), bs):
-            batch_idx = t2_indices[off : off + bs]
-            batch_wavs = [waveforms[i] for i in batch_idx]
-            batch_preds = teacher2.transcribe_batch(batch_wavs, sampling_rate=16000)
-            for i, p in zip(batch_idx, batch_preds):
-                t2_map[i] = p
+                # Pass 2: Teacher 2 (Parakeet-TDT-0.6B-v2) in GPU batches
+                # For train split, skip Teacher 2 on obvious non-English / empty cuts to save ~15-20% GPU time.
+                t2_indices: list[int] = []
+                for idx, pred in enumerate(t1_preds):
+                    if run_teacher2_on_all:
+                        t2_indices.append(idx)
+                        continue
+                    if pred.raw_text.strip() and (pred.detected_lang in (None, "en")):
+                        if pred.lang_prob is None or pred.lang_prob >= cfg.min_en_prob:
+                            t2_indices.append(idx)
 
-        # Evaluate consensus & write shard label file atomically
+                t2_map: dict[int, TeacherPrediction] = {}
+                bs = max(1, cfg.teacher2_batch_size)
+                for off in range(0, len(t2_indices), bs):
+                    batch_idx = t2_indices[off : off + bs]
+                    batch_wavs = [waveforms[i] for i in batch_idx]
+                    batch_preds = teacher2.transcribe_batch(batch_wavs, sampling_rate=16000)
+                    for i, p in zip(batch_idx, batch_preds):
+                        t2_map[i] = p
+
+                for idx, (cut, t1_pred) in enumerate(zip(valid_cuts, t1_preds)):
+                    rec = evaluate_consensus(
+                        cut_id=cut["id"],
+                        duration_sec=float(cut["duration"]),
+                        t1=t1_pred,
+                        t2=t2_map.get(idx),
+                        cfg=cfg,
+                    )
+                    rec["teacher1_model"] = teacher1.name
+                    rec["teacher2_model"] = teacher2.name
+                    new_records[cut["id"]] = rec
+
+        # Write merged shard label file atomically in exact cuts order
         tmp_path = label_path.with_suffix(".gz.part")
         shard_kept = 0
+        shard_written = 0
         with gzip.open(tmp_path, "wt", encoding="utf-8") as out_f:
-            for idx, (cut, t1_pred) in enumerate(zip(valid_cuts, t1_preds)):
-                rec = evaluate_consensus(
-                    cut_id=cut["id"],
-                    duration_sec=float(cut["duration"]),
-                    t1=t1_pred,
-                    t2=t2_map.get(idx),
-                    cfg=cfg,
-                )
-                rec["teacher1_model"] = teacher1.name
-                rec["teacher2_model"] = teacher2.name
+            for cut in cuts:
+                cid = cut["id"]
+                rec = reused_map.get(cid) or new_records.get(cid)
+                if rec is None:
+                    continue
+                if cid in reused_map:
+                    seeded_cuts_reused += 1
                 out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                shard_written += 1
 
                 st = rec["status"]
                 status_counts[st] = status_counts.get(st, 0) + 1
                 status_seconds[st] = status_seconds.get(st, 0.0) + float(rec["duration_sec"])
                 if st == "labeled_ok":
                     shard_kept += 1
-                    if rec["teacher_wer"] is not None:
+                    if rec.get("teacher_wer") is not None:
                         wer_values.append(float(rec["teacher_wer"]))
 
         tmp_path.replace(label_path)
@@ -623,12 +702,14 @@ def label_split_shards(
 
         elapsed = time.monotonic() - t0
         logger.info(
-            "[%s] Labeled shard %06d: %d/%d kept (%.1f%%) in %.1fs",
+            "[%s] Labeled shard %06d: %d/%d kept (%.1f%% | reused=%d, new=%d) in %.1fs",
             split,
             shard_idx,
             shard_kept,
-            len(valid_cuts),
-            100.0 * shard_kept / max(len(valid_cuts), 1),
+            shard_written,
+            100.0 * shard_kept / max(shard_written, 1),
+            len(reused_map),
+            len(new_records),
             elapsed,
         )
 
@@ -640,6 +721,7 @@ def label_split_shards(
         "split": split,
         "total_shards": len(cuts_files),
         "resumed_shards": resumed_shards,
+        "seeded_cuts_reused": seeded_cuts_reused,
         "processed_shards": processed_shards,
         "total_cuts": total_cuts,
         "kept_cuts": kept_cuts,

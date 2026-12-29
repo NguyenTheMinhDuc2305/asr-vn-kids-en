@@ -326,3 +326,100 @@ def test_colab_label_notebook_valid_json_and_placeholders() -> None:
 
     assert not re.search(r"hf_[A-Za-z0-9]{15,}", cell1_src)
     assert not re.search(r"ghp_[A-Za-z0-9]{15,}", cell1_src)
+
+
+def test_seed_labels_prefix_reuses_v1_cuts(tmp_path: Path) -> None:
+    """When scaling v1 -> v2, previously labeled v1 cut_ids are reused from MinIO with zero GPU calls."""
+    from asr_vn_kids.config import MinioConfig
+    from asr_vn_kids.storage.minio_store import MinioCheckpointStore
+
+    v1_label_line = json.dumps(
+        {
+            "cut_id": "v1_cut",
+            "duration_sec": 3.0,
+            "status": "labeled_ok",
+            "final_text": "MY NAME IS AN",
+            "raw_text": "My name is An.",
+            "teacher_wer": 0.0,
+        }
+    )
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb") as gf:
+        gf.write((v1_label_line + "\n").encode("utf-8"))
+    v1_gz_bytes = buf.getvalue()
+
+    class _FakeS3:
+        def __init__(self) -> None:
+            self.uploaded: dict[str, bytes] = {}
+
+        def head_bucket(self, Bucket: str) -> None:
+            return None
+
+        def get_paginator(self, name: str):
+            assert name == "list_objects_v2"
+
+            class _Pag:
+                def paginate(self, Bucket: str, Prefix: str):
+                    if Prefix == "phase_b_v1_50h/stage4_labels/train/":
+                        yield {"Contents": [{"Key": "phase_b_v1_50h/stage4_labels/train/labels.000000.jsonl.gz"}]}
+                    else:
+                        yield {"Contents": []}
+
+            return _Pag()
+
+        def get_object(self, Bucket: str, Key: str):
+            assert Key == "phase_b_v1_50h/stage4_labels/train/labels.000000.jsonl.gz"
+            return {"Body": io.BytesIO(v1_gz_bytes)}
+
+        def download_file(self, Bucket: str, Key: str, Filename: str):
+            class _Err(Exception):
+                response = {"Error": {"Code": "404"}}
+
+            raise _Err("not found")
+
+        def upload_file(self, Filename: str, Bucket: str, Key: str):
+            self.uploaded[Key] = Path(Filename).read_bytes()
+
+    store = MinioCheckpointStore(
+        MinioConfig(endpoint="https://minio.local", access_key="a", secret_key="b", bucket="asr", prefix="phase_b_v2_150h"),
+        s3_client=_FakeS3(),
+    )
+
+    stitched_split = tmp_path / "stitched" / "train"
+    _write_stage1_3_shard(
+        stitched_split,
+        0,
+        [
+            (_make_cut("v1_cut", "d1", 0.0, 3.0), _make_flac_bytes(3.0)),
+            (_make_cut("v2_cut", "d2", 0.0, 3.0), _make_flac_bytes(3.0)),
+        ],
+    )
+
+    seen_lens: list[int] = []
+
+    class _MockT1:
+        name = "mock-t1"
+
+        def transcribe_batch(self, waveforms, sampling_rate=16000):
+            seen_lens.append(len(waveforms))
+            return [TeacherPrediction("I like reading books.", detected_lang="en", lang_prob=0.97, no_speech_prob=0.02)] * len(waveforms)
+
+    class _MockT2:
+        name = "mock-t2"
+
+        def transcribe_batch(self, waveforms, sampling_rate=16000):
+            return [TeacherPrediction("i like reading books")] * len(waveforms)
+
+    res = label_split_shards(
+        split="train",
+        stitched_split_dir=stitched_split,
+        labels_out_dir=tmp_path / "labels_v2",
+        teacher1=_MockT1(),
+        teacher2=_MockT2(),
+        cfg=ConsensusConfig(),
+        minio_store=store,
+        seed_labels_prefixes=["phase_b_v1_50h"],
+    )
+    assert res["seeded_cuts_reused"] == 1
+    assert res["kept_cuts"] == 2
+    assert seen_lens == [1]  # Only v2_cut was sent to GPU teachers!
