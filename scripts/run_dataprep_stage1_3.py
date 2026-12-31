@@ -365,13 +365,27 @@ def main() -> None:
 
             if not args.skip_hf_upload and hf_repo and shar_summary:
                 reached = registry.total_clean_seconds(args.batch_id) >= target_sec
-                hf_url = upload_shar_to_private_hf(
-                    wave_shar_dir,
-                    repo_id=hf_repo,
-                    audit_report=audit_report,
-                    batch_id=args.batch_id,
-                    create_tag=args.hf_tag if reached else None,
-                )
+                for attempt in range(1, 6):
+                    try:
+                        hf_url = upload_shar_to_private_hf(
+                            wave_shar_dir,
+                            repo_id=hf_repo,
+                            audit_report=audit_report,
+                            batch_id=args.batch_id,
+                            create_tag=args.hf_tag if reached else None,
+                        )
+                        break
+                    except Exception as exc:
+                        if attempt >= 5:
+                            raise
+                        wait_s = min(60, 10 * attempt)
+                        logger.warning(
+                            "HF upload attempt %d/5 failed (%s); retrying in %ds...",
+                            attempt,
+                            exc,
+                            wait_s,
+                        )
+                        time.sleep(wait_s)
                 logger.info(
                     "Wave %d uploaded to private HF (%s) | cumulative_clean=%.3fh",
                     wave_num,
